@@ -441,6 +441,16 @@
     </div>
   </div>
 
+  <div class="modal-overlay" id="addrSyncModal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2>Update from Excel</h2>
+        <button class="modal-close" onclick="closeModal('addrSyncModal')">Close</button>
+      </div>
+      <div id="addrSyncBody"></div>
+    </div>
+  </div>
+
   <div class="modal-overlay" id="addressBookModal">
     <div class="modal-box">
       <div class="modal-head">
@@ -479,7 +489,11 @@
           <button class="btn-secondary" style="flex:1; margin:0;" onclick="document.getElementById('addrExcelInput').click()">📊 Import from Excel</button>
           <button class="btn-secondary" style="flex:1; margin:0;" onclick="document.getElementById('addrPhotoInput').click()">📷 Scan photo</button>
         </div>
-        <button class="btn-secondary" style="margin-top:8px;" onclick="exportAddressBookExcel()">📥 Export everything to Excel</button>
+        <div class="strategy-row" style="margin-top:8px;">
+          <button class="btn-secondary" style="flex:1; margin:0;" onclick="exportAddressBookExcel()">📥 Download Excel</button>
+          <button class="btn-secondary" style="flex:1; margin:0;" onclick="document.getElementById('addrSyncInput').click()">📤 Upload updated Excel</button>
+        </div>
+        <input type="file" id="addrSyncInput" accept=".xlsx,.xls" style="display:none" onchange="handleAddrSyncUpload(event)">
         <input type="file" id="addrExcelInput" accept=".xlsx,.xls,.csv" style="display:none" onchange="handleAddrExcelUpload(event)">
         <input type="file" id="addrPhotoInput" accept="image/*" capture="environment" style="display:none" onchange="handleAddrPhotoUpload(event)">
         <div id="addrImportPreview"></div>
@@ -1245,6 +1259,150 @@ function exportAddressBookExcel(){
   XLSX.writeFile(wb, `EA_Address_Book_${localDateKey(new Date())}.xlsx`);
   const st = document.getElementById('newAddrStatus');
   if (st) st.textContent = `✓ Exported ${locs.length} locations and ${lanes.length} lane rates.`;
+}
+
+// ---------- Excel round trip: upload the downloaded workbook after editing it ----------
+// Reads the same workbook "Download Excel" produces ("All Locations" and "Lane
+// Rates" tabs), compares it with what's saved right now, and shows exactly what
+// would be added / changed BEFORE anything is written. Built-in Amrize rows are
+// never touched. Entries missing from the file are only deleted if asked.
+let addrSyncPlan = null;
+
+function syncCell(row, name){
+  const key = Object.keys(row).find(k => k.trim().toLowerCase() === name.toLowerCase());
+  const v = key === undefined ? '' : row[key];
+  return (v === undefined || v === null) ? '' : String(v).trim();
+}
+function syncIsBuiltIn(row){ return /built-?in/i.test(syncCell(row, 'Where it lives')); }
+function syncNum(v){ if (v === '' || v === null || v === undefined) return null; const n = parseFloat(String(v).replace(/[$,]/g, '')); return isNaN(n) ? NaN : n; }
+
+// Pure comparison: file rows vs. what's saved. Returns the full plan.
+function computeAddressSync(locRows, laneRows, savedLocs, savedLanes){
+  const lc = t => (t || '').trim().toLowerCase();
+  const plan = { locs: { add: [], change: [], same: 0, skipped: [], remove: [] }, lanes: { add: [], change: [], same: 0, skipped: [], remove: [] } };
+  const fileLocKeys = new Set(), fileLaneKeys = new Set();
+
+  locRows.forEach((row, i) => {
+    if (syncIsBuiltIn(row)) return;
+    const name = syncCell(row, 'Name'), address = syncCell(row, 'Address');
+    if (!name && !address) return;
+    if (!name || !address) { plan.locs.skipped.push(`Row ${i + 2}: "${name || address}" needs both a name and an address`); return; }
+    const company = syncCell(row, 'Company') || defaultCustomerLabel;
+    const type = /^site$/i.test(syncCell(row, 'Type')) ? 'site' : 'plant';
+    const rate = syncNum(syncCell(row, '$/ton'));
+    if (Number.isNaN(rate)) { plan.locs.skipped.push(`"${name}": $/ton "${syncCell(row, '$/ton')}" isn't a number`); return; }
+    const hours = syncCell(row, 'Hours');
+    const next = { name, address, company, type, rate, hours };
+    fileLocKeys.add(lc(name));
+    const cur = savedLocs.find(c => lc(c.station_name) === lc(name));
+    if (!cur) { plan.locs.add.push(next); return; }
+    const curRate = (cur.rate_per_ton === null || cur.rate_per_ton === undefined || cur.rate_per_ton === '') ? null : Number(cur.rate_per_ton);
+    const diffs = [];
+    if ((cur.address || '').trim() !== address) diffs.push(`address: ${cur.address || '(blank)'} → ${address}`);
+    if (lc(cur.customer || defaultCustomerLabel) !== lc(company)) diffs.push(`company: ${cur.customer || defaultCustomerLabel} → ${company}`);
+    if ((cur.location_type || 'site') !== type) diffs.push(`type: ${cur.location_type || 'site'} → ${type}`);
+    if (curRate !== rate) diffs.push(`$/ton: ${curRate === null ? '(none)' : curRate} → ${rate === null ? '(none)' : rate}`);
+    if ((cur.hours || '').trim() !== hours) diffs.push(`hours: ${cur.hours || '(none)'} → ${hours || '(none)'}`);
+    if (diffs.length) plan.locs.change.push({ ...next, diffs }); else plan.locs.same++;
+  });
+  savedLocs.forEach(c => { if (!fileLocKeys.has(lc(c.station_name))) plan.locs.remove.push({ name: c.station_name, address: c.address }); });
+
+  laneRows.forEach((row, i) => {
+    if (syncIsBuiltIn(row)) return;
+    const company = syncCell(row, 'Company'), origin = syncCell(row, 'Pickup'), dest = syncCell(row, 'Delivery');
+    if (!company && !origin && !dest) return;
+    const rate = syncNum(syncCell(row, '$/ton'));
+    if (!company || !origin || !dest || rate === null || Number.isNaN(rate)) { plan.lanes.skipped.push(`Row ${i + 2}: ${[company, origin, dest].filter(Boolean).join(' / ') || 'blank'} needs a company, pickup, delivery and a $/ton number`); return; }
+    if (lc(company) === lc(defaultCustomerLabel)) { plan.lanes.skipped.push(`${origin} → ${dest}: ${company} rates are built into the app and can't be changed from Excel`); return; }
+    const key = [company, origin, dest].map(lc).join('|');
+    fileLaneKeys.add(key);
+    const cur = savedLanes.find(r => [r.company, r.origin_name, r.destination_name].map(lc).join('|') === key);
+    const next = { company, origin, dest, rate };
+    if (!cur) plan.lanes.add.push(next);
+    else if (Number(cur.rate_per_ton) !== rate) plan.lanes.change.push({ ...next, diffs: [`$/ton: ${cur.rate_per_ton} → ${rate}`] });
+    else plan.lanes.same++;
+  });
+  savedLanes.forEach(r => { if (!fileLaneKeys.has([r.company, r.origin_name, r.destination_name].map(lc).join('|'))) plan.lanes.remove.push({ company: r.company, origin: r.origin_name, dest: r.destination_name, rate: r.rate_per_ton }); });
+  return plan;
+}
+
+function handleAddrSyncUpload(event){
+  const file = event.target.files && event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  if (typeof XLSX === 'undefined') { alert('Excel reading isn\'t available right now — check your connection and try again.'); return; }
+  const reader = new FileReader();
+  reader.onload = e => {
+    try {
+      const wb = XLSX.read(e.target.result, { type: 'array' });
+      const find = n => wb.SheetNames.find(x => x.trim().toLowerCase() === n.toLowerCase());
+      const locName = find('All Locations'), laneName = find('Lane Rates');
+      if (!locName && !laneName) { alert('This doesn\'t look like the address book workbook — it needs an "All Locations" and/or a "Lane Rates" tab. Use "Download Excel" first, edit that file, then upload it.'); return; }
+      const rowsOf = n => n ? XLSX.utils.sheet_to_json(wb.Sheets[n], { defval: '' }) : null;
+      const locRows = rowsOf(locName), laneRows = rowsOf(laneName);
+      addrSyncPlan = computeAddressSync(locRows || [], laneRows || [], locRows ? customAddressCache : [], laneRows ? customRatesCache : []);
+      renderAddrSync();
+      document.getElementById('addrSyncModal').classList.add('show');
+    } catch (err) { alert('Could not read that file — ' + err.message); }
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+function renderAddrSync(){
+  const P = addrSyncPlan, body = document.getElementById('addrSyncBody');
+  const e = escapeHtmlSafe;
+  const total = P.locs.add.length + P.locs.change.length + P.lanes.add.length + P.lanes.change.length;
+  const sect = (title, items, fmt, open) => items.length ? `<details ${open ? 'open' : ''} style="margin-bottom:8px;"><summary style="cursor:pointer; font-weight:600;">${title} (${items.length})</summary><div class="tonnage-hint" style="margin-top:6px;">${items.map(fmt).join('<br>')}</div></details>` : '';
+  const removeCount = P.locs.remove.length + P.lanes.remove.length;
+  body.innerHTML = `
+    <div class="tonnage-hint" style="margin-bottom:10px;">Nothing is saved until you tap the button at the bottom. Built-in Amrize rows are never changed.</div>
+    <h3 style="margin:8px 0;">Locations</h3>
+    ${sect('➕ New', P.locs.add, x => `<strong>${e(x.name)}</strong> — ${e(x.address)} (${e(x.company)}, ${x.type}${x.rate !== null ? ', $' + x.rate + '/ton' : ''}${x.hours ? ', ' + e(x.hours) : ''})`, true)}
+    ${sect('✏️ Changed', P.locs.change, x => `<strong>${e(x.name)}</strong><br>&nbsp;&nbsp;${x.diffs.map(e).join('<br>&nbsp;&nbsp;')}`, true)}
+    ${sect('⚠️ Skipped', P.locs.skipped, e, true)}
+    <div class="tonnage-hint">${P.locs.same} already up to date.</div>
+    <h3 style="margin:14px 0 8px;">Lane rates</h3>
+    ${sect('➕ New', P.lanes.add, x => `${e(x.company)}: ${e(x.origin)} → ${e(x.dest)} at <strong>$${x.rate}/ton</strong>`, true)}
+    ${sect('✏️ Changed', P.lanes.change, x => `${e(x.company)}: ${e(x.origin)} → ${e(x.dest)}<br>&nbsp;&nbsp;${x.diffs.map(e).join('')}`, true)}
+    ${sect('⚠️ Skipped', P.lanes.skipped, e, true)}
+    <div class="tonnage-hint">${P.lanes.same} already up to date.</div>
+    ${removeCount ? `<div style="margin:14px 0; padding:10px; border:1px solid rgba(239,68,68,.5); border-radius:8px;">
+      <label style="display:flex; gap:8px; align-items:flex-start; cursor:pointer;">
+        <input type="checkbox" id="addrSyncDelete" style="margin-top:3px;">
+        <span><strong>Also delete ${removeCount} saved entr${removeCount === 1 ? 'y' : 'ies'} that aren't in this file</strong> (leave unchecked to keep them)</span>
+      </label>
+      <details style="margin-top:6px;"><summary class="tonnage-hint" style="cursor:pointer;">Show which</summary><div class="tonnage-hint">
+        ${P.locs.remove.map(x => '📍 ' + e(x.name)).join('<br>')}${P.locs.remove.length && P.lanes.remove.length ? '<br>' : ''}${P.lanes.remove.map(x => '🛣️ ' + e(x.company) + ': ' + e(x.origin) + ' → ' + e(x.dest)).join('<br>')}
+      </div></details></div>` : ''}
+    <button class="btn-secondary" id="addrSyncApplyBtn" onclick="applyAddrSync()">${total ? `✓ Save ${total} change${total === 1 ? '' : 's'} to the Sheet` : 'Nothing to save — Close'}</button>
+    <div id="addrSyncStatus" class="tonnage-hint"></div>`;
+  if (!total && !removeCount) document.getElementById('addrSyncApplyBtn').onclick = () => closeModal('addrSyncModal');
+}
+
+async function applyAddrSync(){
+  const P = addrSyncPlan; if (!P) return;
+  const delBox = document.getElementById('addrSyncDelete');
+  const doDelete = !!(delBox && delBox.checked);
+  if (doDelete && !confirm(`Permanently delete ${P.locs.remove.length + P.lanes.remove.length} saved entries that aren't in your file?`)) return;
+  const btn = document.getElementById('addrSyncApplyBtn'), st = document.getElementById('addrSyncStatus');
+  btn.disabled = true;
+  const jobs = [];
+  P.locs.add.concat(P.locs.change).forEach(x => jobs.push({ label: x.name, run: () => fetchBridge('saveCustomAddress', { stationName: x.name, address: x.address, customer: x.company, locationType: x.type, ratePerTon: x.rate === null ? '' : x.rate, hours: x.hours }) }));
+  P.lanes.add.concat(P.lanes.change).forEach(x => jobs.push({ label: `${x.origin} → ${x.dest}`, run: () => fetchBridge('saveCustomRate', { company: x.company, originName: x.origin, destinationName: x.dest, ratePerTon: x.rate }) }));
+  if (doDelete) {
+    P.locs.remove.forEach(x => jobs.push({ label: 'delete ' + x.name, run: () => fetchBridge('deleteCustomAddress', { stationName: x.name }) }));
+    P.lanes.remove.forEach(x => jobs.push({ label: `delete ${x.origin} → ${x.dest}`, run: () => fetchBridge('deleteCustomRate', { company: x.company, originName: x.origin, destinationName: x.dest }) }));
+  }
+  let done = 0; const failed = [];
+  for (const j of jobs) {
+    st.textContent = `Saving ${done + failed.length + 1} of ${jobs.length}…`;
+    try { await j.run(); done++; } catch (err) { failed.push(`${j.label} (${err.message})`); }
+  }
+  await loadCustomAddresses(); await loadCustomRates();
+  populateCustomerDropdowns(); renderAddressBook();
+  addrSyncPlan = null;
+  document.getElementById('addrSyncBody').innerHTML = `<div class="empty-hint">✓ Saved ${done} change${done === 1 ? '' : 's'} to your Google Sheet.</div>` +
+    (failed.length ? `<div class="tonnage-hint" style="color:#f87171;">${failed.length} didn't go through:<br>${failed.map(escapeHtmlSafe).join('<br>')}<br>Upload the file again to retry just those.</div>` : '');
 }
 
 function cancelAddrEdit(){

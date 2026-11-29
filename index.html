@@ -2871,13 +2871,20 @@ function locationLine(label, station, address){
 // Safety net: tell the dispatcher, right on the driver's message card, when a
 // job has no pickup or delivery address — otherwise that line is just missing
 // from the text and the driver gets no directions.
+function sameAddress(a, b){
+  const n = x => (x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return !!n(a) && n(a) === n(b);
+}
+
 function addressWarning(fieldsList){
   const bad = [];
   fieldsList.forEach((f, i) => {
     const miss = [];
     if (!f.pickupAddress) miss.push('pickup address');
     if (!f.deliveryAddress) miss.push('delivery address');
-    if (miss.length) bad.push((fieldsList.length > 1 ? `Job ${i + 1}: ` : '') + 'missing ' + miss.join(' and '));
+    const prefix = fieldsList.length > 1 ? `Job ${i + 1}: ` : '';
+    if (miss.length) bad.push(prefix + 'missing ' + miss.join(' and '));
+    else if (sameAddress(f.pickupAddress, f.deliveryAddress)) bad.push(prefix + 'pickup and delivery have the SAME address (' + f.pickupAddress + ') — one of them is probably wrong');
   });
   return bad.length ? '⚠ ' + bad.join('; ') + ' — fix it in Load details before sending.' : '';
 }
@@ -4966,9 +4973,10 @@ function pushGroupsToExpander(groupsToPush){
     if (!a.pickupAddress) miss.push('pickup');
     if (!a.deliveryAddress) miss.push('delivery');
     if (miss.length) missingAddr.push(`• ${g.site || 'unnamed site'} — no ${miss.join(' or ')} address`);
+    else if (sameAddress(a.pickupAddress, a.deliveryAddress)) missingAddr.push(`• ${g.site || 'unnamed site'} — pickup and delivery resolve to the SAME address (${a.pickupAddress})`);
   });
   if (missingAddr.length) {
-    if (!confirm(`Address not found in the address book for:\n${missingAddr.join('\n')}\n\nPush anyway? (You can type or paste the address in Load details before sending.)`)) return;
+    if (!confirm(`Check these addresses before pushing:\n${missingAddr.join('\n')}\n\nPush anyway? (You can type or paste the address in Load details before sending.)`)) return;
   }
 
   const jobs = usable.map(buildExpanderJobFromGroup);

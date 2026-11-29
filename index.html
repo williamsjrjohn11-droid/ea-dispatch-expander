@@ -220,6 +220,19 @@
   .value-label{color:var(--text-dim);}
   .tonnage-hint{font-size:11px; color:var(--text-dim); margin:10px 0; line-height:1.5;}
 
+  /* Calendar icon on date fields: dark by default, so flip it to bright white */
+  input[type="date"]::-webkit-calendar-picker-indicator,
+  input[type="datetime-local"]::-webkit-calendar-picker-indicator,
+  input[type="month"]::-webkit-calendar-picker-indicator{
+    filter: invert(1) brightness(1.8);
+    opacity: 1;
+    cursor: pointer;
+  }
+  input[type="date"]::-webkit-calendar-picker-indicator:hover,
+  input[type="datetime-local"]::-webkit-calendar-picker-indicator:hover{
+    filter: invert(68%) sepia(90%) saturate(900%) hue-rotate(5deg) brightness(1.1); /* amber on hover */
+  }
+
   input[type="time"]::-webkit-calendar-picker-indicator{
     filter: invert(1);
     cursor: pointer;

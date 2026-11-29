@@ -233,7 +233,6 @@
     filter: invert(68%) sepia(90%) saturate(900%) hue-rotate(5deg) brightness(1.1); /* amber on hover */
   }
 
-  .route-pick{ display:flex; flex-direction:column; gap:4px; margin:4px 0; }
   .addr-del-x{ flex:none; background:rgba(239,68,68,.15); color:#ef4444; border:1px solid rgba(239,68,68,.5);
     border-radius:6px; width:26px; height:26px; line-height:1; font-size:14px; font-weight:700; cursor:pointer; padding:0; }
   .addr-del-x:hover{ background:#ef4444; color:#fff; }
@@ -5096,26 +5095,6 @@ function exactRouteSplit(label){
   return null;
 }
 
-function locationDatalistHtml(){
-  return '<datalist id="locDatalist">' +
-    getUniqueLocations().map(l => `<option value="${escapeHtmlSafe(l.name)}"></option>`).join('') + '</datalist>';
-}
-
-// Fires when either Pickup or Delivery box changes. Once both have a value the
-// column's site becomes "Pickup to Delivery" and the lane's rate is filled in
-// when one is saved for that pair.
-async function handleRoutePick(groupKey, boxEl){
-  const pick = (boxEl.querySelector('[data-role="pick"]').value || '').trim();
-  const drop = (boxEl.querySelector('[data-role="drop"]').value || '').trim();
-  if (!pick || !drop) return;
-  const group = findGroup(groupKey);
-  const fields = { site: `${pick} to ${drop}` };
-  const company = group && group.company;
-  const rate = (!company || company === defaultCustomerLabel) ? matchRate(pick, drop) : matchCustomRate(company, pick, drop);
-  if (rate && rate.matched) fields.rate_per_ton = rate.ratePerTon;
-  await syncGroupFields(groupKey, fields);
-}
-
 function resolveHalf(name, useBookName){
   const n = (name || '').trim();
   if (!n) return { station: '', address: '', confidence: 0 };
@@ -5356,13 +5335,6 @@ function renderPlanDashboardInner(startDate, endDate){
         ${knownSites.map(s => `<option value="${escapeHtmlSafe(s.key)}" ${siteLabelFor(s)===g.site ? 'selected' : ''}>${escapeHtmlSafe(s.label)}</option>`).join('')}
         <option value="__custom__">+ Custom site...</option>
       </select>
-      ${(() => { const h = exactRouteSplit(g.site) || {pickup:'', delivery:''};
-        return `<div class="route-pick" onchange="handleRoutePick('${gk}', this)">
-        <div class="report-stat-label" style="text-align:left;">Pickup</div>
-        <input class="plan-cell-input" list="locDatalist" data-role="pick" placeholder="Type to search…" value="${escapeHtmlSafe(h.pickup)}">
-        <div class="report-stat-label" style="text-align:left;">Delivery</div>
-        <input class="plan-cell-input" list="locDatalist" data-role="drop" placeholder="Type to search…" value="${escapeHtmlSafe(h.delivery)}">
-      </div>`; })()}
       <select class="plan-cell-input" onchange="handleCompanySelectChange('${gk}', this)">
         ${!g.company ? '<option value="" selected>Select co...</option>' : ''}
         ${companyOptions}
@@ -5490,7 +5462,6 @@ function renderPlanDashboardInner(startDate, endDate){
     </div>`;
 
   bodyEl.innerHTML = `
-    ${locationDatalistHtml()}
     ${summaryHtml}
     ${addDriverSelectHtml}
     ${filterHtml}

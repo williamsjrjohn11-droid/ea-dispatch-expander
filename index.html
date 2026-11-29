@@ -1537,7 +1537,7 @@ function matchLocation(text){
   }
 
   const words = norm.split(' ').filter(w => w.length > 2);
-  let best = null, bestScore = 0;
+  let best = null, bestScore = 0, bestExact = false, bestExtra = Infinity;
   const scoreCandidate = (candName, candAddress) => {
     const candNorm = normalize(candName);
     const candWords = candNorm.split(' ');
@@ -1549,9 +1549,16 @@ function matchLocation(text){
       if (w.length >= 5 && !GENERIC_WORDS.has(w) &&
           candWords.some(cw => cw.length >= 5 && !GENERIC_WORDS.has(cw) && levenshtein(w, cw) <= 1)) score++;
     });
-    if (score > bestScore) {
-      bestScore = score;
-      best = { station: candName.trim(), address: candAddress, confidence: score / Math.max(words.length, 1) };
+    // On equal scores prefer an exact name match, then the entry with the fewest
+    // extra words — so "United Sand" picks "United Sand & Gravel", not
+    // "United Sand & Gravel Island Plant" just because it was listed first.
+    const exact = candNorm === norm;
+    const extra = candWords.length - score;
+    const better = score > bestScore ||
+      (score > 0 && score === bestScore && ((exact && !bestExact) || (exact === bestExact && extra < bestExtra)));
+    if (better) {
+      bestScore = score; bestExact = exact; bestExtra = extra;
+      best = { station: candName.trim(), address: candAddress, confidence: Math.min(1, score / Math.max(words.length, 1)) };
     }
   };
   ADDRESS_BOOK.forEach(row => {
@@ -2513,7 +2520,7 @@ function renderOutput(){
   }
   lines.push('');
   if(f.deliveryStation || f.deliveryAddress){
-    lines.push(`Delivery - ${f.deliveryStation}${f.deliveryAddress ? ' — ' + f.deliveryAddress : ''}`);
+    lines.push(locationLine('Delivery', f.deliveryStation, f.deliveryAddress));
   }
   lines.push('');
   if(f.siteOpens) lines.push(f.siteOpens);
@@ -2855,12 +2862,32 @@ function updateTotals(){
 // edit is dropped and the card says so, so a stale hand-edit never goes out.
 const driverMsgBases = {}; // card key -> latest generated (note-free) message
 
+function locationLine(label, station, address){
+  const st = station || '', ad = address || '';
+  if (st && ad && st !== ad) return `${label} - ${st} — ${ad}`;
+  return `${label} - ${st || ad}`;
+}
+
+// Safety net: tell the dispatcher, right on the driver's message card, when a
+// job has no pickup or delivery address — otherwise that line is just missing
+// from the text and the driver gets no directions.
+function addressWarning(fieldsList){
+  const bad = [];
+  fieldsList.forEach((f, i) => {
+    const miss = [];
+    if (!f.pickupAddress) miss.push('pickup address');
+    if (!f.deliveryAddress) miss.push('delivery address');
+    if (miss.length) bad.push((fieldsList.length > 1 ? `Job ${i + 1}: ` : '') + 'missing ' + miss.join(' and '));
+  });
+  return bad.length ? '⚠ ' + bad.join('; ') + ' — fix it in Load details before sending.' : '';
+}
+
 function notePrefix(note){
   const n = (note || '').trim();
   return n ? `⚠️ IMPORTANT: ${n}\n\n` : '';
 }
 
-function driverMsgCardHtml(panel, driverName, phone, headerText, baseMsg){
+function driverMsgCardHtml(panel, driverName, phone, headerText, baseMsg, warn){
   const key = panel + '|' + driverName;
   let ov = driverMsgOverrides[key];
   let reset = false;
@@ -2876,6 +2903,7 @@ function driverMsgCardHtml(panel, driverName, phone, headerText, baseMsg){
       <div class="driver-msg-head">
         <span class="driver-name">${escapeHtml(headerText)}</span>
       </div>
+      ${warn ? `<div class="to-banner to-warn" style="margin-bottom:8px;">${escapeHtml(warn)}</div>` : ''}
       <input type="text" class="search-input driver-note-input" style="margin-bottom:8px;" placeholder="⚠️ Important note for ${escapeHtml(driverName)} (goes at the very top)" value="${escapeHtml(note)}" oninput="handleDriverNoteInput('${dn}', this.value)">
       <textarea class="driver-msg-edit" id="${msgId}" rows="${Math.min(22, Math.max(8, body.split('\n').length + 1))}" oninput="handleDriverMsgEdit('${escapeHtml(key)}')">${escapeHtml(body)}</textarea>
       <div class="tonnage-hint" id="${msgId}_hint" style="margin-bottom:8px;">${reset ? 'Loads/details changed, so your hand edits to this message were reset.' : (ov ? 'Edited by hand.' : '')}</div>
@@ -2978,7 +3006,7 @@ function renderDriverMessages(){
     }
     lines.push('');
     if(f.deliveryStation || f.deliveryAddress){
-      lines.push(`Delivery - ${f.deliveryStation}${f.deliveryAddress ? ' — ' + f.deliveryAddress : ''}`);
+      lines.push(locationLine('Delivery', f.deliveryStation, f.deliveryAddress));
     }
     lines.push('');
     if(f.siteOpens) lines.push(f.siteOpens);
@@ -2991,7 +3019,7 @@ function renderDriverMessages(){
     if (f.pickupMapsLink) { lines.push(''); lines.push('Pickup location: ' + f.pickupMapsLink); }
 
     const msg = lines.join('\n');
-    return driverMsgCardHtml('single', d.name, d.phone, `${d.name} — ${qty} load${qty==1?'':'s'} across 1 job`, msg);
+    return driverMsgCardHtml('single', d.name, d.phone, `${d.name} — ${qty} load${qty==1?'':'s'} across 1 job`, msg, addressWarning([f]));
   }).join('');
 }
 
@@ -3047,10 +3075,10 @@ function renderCombinedDriverMessages(){
       if (f.rate_per_ton !== undefined && f.rate_per_ton !== null && f.rate_per_ton !== '') lines.push(`Rate - $${Number(f.rate_per_ton).toFixed(2)}/ton`);
       if (f.product) lines.push(`Product - ${f.product}`);
       if (f.pickupStation || f.pickupAddress) {
-        lines.push(`Pickup - ${f.pickupStation}${f.pickupAddress ? ' — ' + f.pickupAddress : ''}`);
+        lines.push(locationLine('Pickup', f.pickupStation, f.pickupAddress));
       }
       if (f.deliveryStation || f.deliveryAddress) {
-        lines.push(`Delivery - ${f.deliveryStation}${f.deliveryAddress ? ' — ' + f.deliveryAddress : ''}`);
+        lines.push(locationLine('Delivery', f.deliveryStation, f.deliveryAddress));
       }
       if (f.siteOpens) lines.push(f.siteOpens);
       else if (f.time) lines.push(`Site opens at ${f.time}`);
@@ -3059,7 +3087,8 @@ function renderCombinedDriverMessages(){
     const msg = lines.join('\n');
     const driverObj = driversCache.find(d => d.name === driverName);
     return driverMsgCardHtml('combined', driverName, driverObj && driverObj.phone,
-      `${driverName} — ${totalQty} load${totalQty === 1 ? '' : 's'} across ${jobs.length} job${jobs.length === 1 ? '' : 's'}`, msg);
+      `${driverName} — ${totalQty} load${totalQty === 1 ? '' : 's'} across ${jobs.length} job${jobs.length === 1 ? '' : 's'}`, msg,
+      addressWarning(jobs.map(j => multiLoadItems[j.idx])));
   }).join('');
 }
 
@@ -4824,36 +4853,53 @@ function addDriverToSpecificDate(driverName, groupKey){
 // Amrize book and every saved custom address). Falls back to splitting on
 // " to " for anything that doesn't match a known option (e.g. a fully
 // custom typed site name).
+// A typed street address ("1400 Crusher Rd Coleman, OK") — used as-is for the
+// address instead of trying to fuzzy-match it against the address book.
+function looksLikeStreetAddress(t){
+  return /^\s*\d{1,6}\s+\S+/.test(t || '') && /[A-Za-z]/.test(t);
+}
+
+// Resolves ONE end of a haul (pickup or delivery) from a name: a typed street
+// address is used directly; otherwise it's looked up in the address book
+// (exact name first, then closest). Confidence comes from the match quality so
+// a shaky guess shows as "low confidence" in the Expander instead of "matched".
+function resolveHalf(name, useBookName){
+  const n = (name || '').trim();
+  if (!n) return { station: '', address: '', confidence: 0 };
+  if (looksLikeStreetAddress(n)) return { station: n, address: n, confidence: 1 };
+  const m = matchLocation(n);
+  if (m.matched) return { station: (useBookName && m.confidence >= 0.5) ? m.station : n, address: m.address, confidence: m.confidence };
+  return { station: n, address: '', confidence: 0 };
+}
+
 function resolveSiteAddressesForGroup(group){
+  const out = (p, d) => ({
+    pickupStation: p.station, pickupAddress: p.address, pickupConfidence: p.confidence,
+    deliveryStation: d.station, deliveryAddress: d.address, deliveryConfidence: d.confidence
+  });
   const opt = (group.company ? getSiteOptions(group.company) : []).find(o => siteLabelForOption(o) === group.site);
   if (opt) {
-    if (opt.kind === 'pair') {
-      const p = matchLocation(opt.station), d = matchLocation(opt.plant);
-      return { pickupStation: opt.station, pickupAddress: p.matched ? p.address : '',
-        deliveryStation: opt.plant, deliveryAddress: d.matched ? d.address : '' };
-    }
-    if (opt.kind === 'cpair') {
-      const p = matchLocation(opt.origin), d = matchLocation(opt.destination);
-      return { pickupStation: opt.origin, pickupAddress: p.matched ? p.address : '',
-        deliveryStation: opt.destination, deliveryAddress: d.matched ? d.address : '' };
-    }
+    if (opt.kind === 'pair') return out(resolveHalf(opt.station), resolveHalf(opt.plant));
+    if (opt.kind === 'cpair') return out(resolveHalf(opt.origin), resolveHalf(opt.destination));
     if (opt.kind === 'location') {
-      // A single saved address with no pickup half — treated as the
-      // delivery/job-site end, matching how these get added (a customer's
-      // own site) rather than a quarry/plant pickup.
-      const m = matchLocation(opt.name);
-      return { pickupStation: '', pickupAddress: '', deliveryStation: opt.name, deliveryAddress: m.matched ? m.address : '' };
+      // A single saved address. If its NAME is itself a lane ("United Sand to
+      // Finley Redi-Mix"), the first half is the pickup — look that up in the
+      // address book — and the saved address belongs to the delivery end.
+      // Otherwise it's just a job site (delivery only).
+      const own = matchLocation(opt.name);
+      const ownAddress = own.matched ? own.address : '';
+      const ownConf = own.matched ? own.confidence : 0;
+      const split = opt.name.match(/^(.*?)\s+to\s+(.*)$/i);
+      if (split && split[1].trim() && split[2].trim()) {
+        return out(resolveHalf(split[1], true), { station: split[2].trim(), address: ownAddress, confidence: ownConf });
+      }
+      return out({ station: '', address: '', confidence: 0 }, { station: opt.name, address: ownAddress, confidence: ownConf });
     }
   }
   const label = group.site || '';
   const splitMatch = label.match(/^(.*?)\s+to\s+(.*)$/i);
-  if (splitMatch) {
-    const p = matchLocation(splitMatch[1]), d = matchLocation(splitMatch[2]);
-    return { pickupStation: splitMatch[1].trim(), pickupAddress: p.matched ? p.address : '',
-      deliveryStation: splitMatch[2].trim(), deliveryAddress: d.matched ? d.address : '' };
-  }
-  const m = matchLocation(label);
-  return { pickupStation: '', pickupAddress: '', deliveryStation: label, deliveryAddress: m.matched ? m.address : '' };
+  if (splitMatch) return out(resolveHalf(splitMatch[1]), resolveHalf(splitMatch[2]));
+  return out({ station: '', address: '', confidence: 0 }, resolveHalf(label));
 }
 
 // Builds one job-fields object in exactly the shape resolveFields() produces
@@ -4875,9 +4921,9 @@ function buildExpanderJobFromGroup(group){
     rate_per_ton: (group.rate_per_ton !== undefined && group.rate_per_ton !== null && group.rate_per_ton !== '') ? group.rate_per_ton : '',
     pickupMapsLink: null, deliveryMapsLink: null, notes: '',
     pickupStation: addr.pickupStation, pickupAddress: addr.pickupAddress,
-    pickupSource: addr.pickupAddress ? 'book' : 'none', pickupConfidence: addr.pickupAddress ? 1 : 0,
+    pickupSource: addr.pickupAddress ? 'book' : 'none', pickupConfidence: addr.pickupAddress ? addr.pickupConfidence : 0,
     deliveryStation: addr.deliveryStation, deliveryAddress: addr.deliveryAddress,
-    deliverySource: addr.deliveryAddress ? 'book' : 'none', deliveryConfidence: addr.deliveryAddress ? 1 : 0,
+    deliverySource: addr.deliveryAddress ? 'book' : 'none', deliveryConfidence: addr.deliveryAddress ? addr.deliveryConfidence : 0,
     detailsChecked: true
   };
 }
@@ -4911,6 +4957,18 @@ function pushGroupsToExpander(groupsToPush){
   if (missingRate.length) {
     const names = missingRate.map(g => g.site || 'unnamed site').join(', ');
     if (!confirm(`No Rate set for: ${names} — the driver message would show no rate line (or $0.00/ton). Push anyway?`)) return;
+  }
+
+  const missingAddr = [];
+  usable.forEach(g => {
+    const a = resolveSiteAddressesForGroup(g);
+    const miss = [];
+    if (!a.pickupAddress) miss.push('pickup');
+    if (!a.deliveryAddress) miss.push('delivery');
+    if (miss.length) missingAddr.push(`• ${g.site || 'unnamed site'} — no ${miss.join(' or ')} address`);
+  });
+  if (missingAddr.length) {
+    if (!confirm(`Address not found in the address book for:\n${missingAddr.join('\n')}\n\nPush anyway? (You can type or paste the address in Load details before sending.)`)) return;
   }
 
   const jobs = usable.map(buildExpanderJobFromGroup);

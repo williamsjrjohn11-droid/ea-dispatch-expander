@@ -233,6 +233,11 @@
     filter: invert(68%) sepia(90%) saturate(900%) hue-rotate(5deg) brightness(1.1); /* amber on hover */
   }
 
+  .route-pick{ display:flex; flex-direction:column; gap:4px; margin:4px 0; }
+  .addr-del-x{ flex:none; background:rgba(239,68,68,.15); color:#ef4444; border:1px solid rgba(239,68,68,.5);
+    border-radius:6px; width:26px; height:26px; line-height:1; font-size:14px; font-weight:700; cursor:pointer; padding:0; }
+  .addr-del-x:hover{ background:#ef4444; color:#fff; }
+
   input[type="time"]::-webkit-calendar-picker-indicator{
     filter: invert(1);
     cursor: pointer;
@@ -1196,6 +1201,27 @@ function editAddressEntry(index){
   document.getElementById('newAddrName').scrollIntoView?.({ behavior: 'smooth', block: 'center' });
 }
 
+async function deleteAddressEntry(index){
+  const loc = addrBookListCache[index];
+  if (!loc) return;
+  if (!loc.custom) {
+    alert(`"${loc.name}" is part of the built-in Amrize list, so it can't be deleted here. Tap it to edit its address instead.`);
+    return;
+  }
+  if (!confirm(`Delete "${loc.name}" from the address book?\n\n${loc.address}\n\nThis can't be undone.`)) return;
+  const statusEl = document.getElementById('newAddrStatus');
+  try {
+    const res = await fetchBridge('deleteCustomAddress', { stationName: loc.name });
+    if (res && res.success === false) throw new Error(res.error || 'not deleted');
+    customAddressCache = customAddressCache.filter(c => c.station_name.toLowerCase() !== loc.name.toLowerCase());
+    if (editingAddrOriginalName && editingAddrOriginalName.toLowerCase() === loc.name.toLowerCase()) cancelAddrEdit();
+    statusEl.textContent = `✓ Deleted "${loc.name}".`;
+    renderAddressBook();
+  } catch (e) {
+    statusEl.textContent = 'Could not delete — check your connection and try again.';
+  }
+}
+
 function cancelAddrEdit(){
   editingAddrOriginalName = null;
   document.getElementById('newAddrName').value = '';
@@ -1235,10 +1261,13 @@ function renderAddressBook(){
     return;
   }
   container.innerHTML = list.map((loc, i) => `
-    <div class="addr-entry" style="cursor:pointer;" onclick="editAddressEntry(${i})">
-      <div class="addr-name">${escapeHtmlSafe(loc.name)} <span class="badge badge-text" style="font-size:9px;">${escapeHtmlSafe(companyBadgeLabel(loc.customer, loc.type))}</span> <span style="color:var(--text3); font-size:11px;">✏️</span></div>
-      <div class="addr-line">${escapeHtmlSafe(loc.address)}</div>
-      ${loc.hours ? `<div class="addr-line">Hours: ${escapeHtmlSafe(loc.hours)}</div>` : ''}
+    <div class="addr-entry" style="cursor:pointer; display:flex; align-items:center; gap:10px;" onclick="editAddressEntry(${i})">
+      <div style="flex:1; min-width:0;">
+        <div class="addr-name">${escapeHtmlSafe(loc.name)} <span class="badge badge-text" style="font-size:9px;">${escapeHtmlSafe(companyBadgeLabel(loc.customer, loc.type))}</span> <span style="color:var(--text3); font-size:11px;">✏️</span></div>
+        <div class="addr-line">${escapeHtmlSafe(loc.address)}</div>
+        ${loc.hours ? `<div class="addr-line">Hours: ${escapeHtmlSafe(loc.hours)}</div>` : ''}
+      </div>
+      <button type="button" class="addr-del-x" title="Delete this address" aria-label="Delete ${escapeHtmlSafe(loc.name)}" onclick="event.stopPropagation(); deleteAddressEntry(${i})">✕</button>
     </div>
   `).join('');
 }
@@ -5047,6 +5076,46 @@ function looksLikeStreetAddress(t){
 // address is used directly; otherwise it's looked up in the address book
 // (exact name first, then closest). Confidence comes from the match quality so
 // a shaky guess shows as "low confidence" in the Expander instead of "matched".
+// ---- Pickup / Delivery pickers ----
+// A planning site is stored as one text label, "Pickup to Delivery". When both
+// halves were picked from the address book, they are exact names, so the label
+// can be taken apart again WITHOUT guessing. Returns {pickup, delivery} or null.
+function exactRouteSplit(label){
+  const text = (label || '').trim();
+  if (!text) return null;
+  const names = new Map();
+  getUniqueLocations().forEach(l => names.set((l.name || '').trim().toLowerCase(), l.name));
+  const isKnown = t => { const k = t.trim().toLowerCase(); return k && (names.has(k) || looksLikeStreetAddress(t)); };
+  const re = /\s+to\s+/gi; let m;
+  while ((m = re.exec(text)) !== null) {
+    const left = text.slice(0, m.index).trim(), right = text.slice(m.index + m[0].length).trim();
+    if (isKnown(left) && isKnown(right)) {
+      return { pickup: names.get(left.toLowerCase()) || left, delivery: names.get(right.toLowerCase()) || right };
+    }
+  }
+  return null;
+}
+
+function locationDatalistHtml(){
+  return '<datalist id="locDatalist">' +
+    getUniqueLocations().map(l => `<option value="${escapeHtmlSafe(l.name)}"></option>`).join('') + '</datalist>';
+}
+
+// Fires when either Pickup or Delivery box changes. Once both have a value the
+// column's site becomes "Pickup to Delivery" and the lane's rate is filled in
+// when one is saved for that pair.
+async function handleRoutePick(groupKey, boxEl){
+  const pick = (boxEl.querySelector('[data-role="pick"]').value || '').trim();
+  const drop = (boxEl.querySelector('[data-role="drop"]').value || '').trim();
+  if (!pick || !drop) return;
+  const group = findGroup(groupKey);
+  const fields = { site: `${pick} to ${drop}` };
+  const company = group && group.company;
+  const rate = (!company || company === defaultCustomerLabel) ? matchRate(pick, drop) : matchCustomRate(company, pick, drop);
+  if (rate && rate.matched) fields.rate_per_ton = rate.ratePerTon;
+  await syncGroupFields(groupKey, fields);
+}
+
 function resolveHalf(name, useBookName){
   const n = (name || '').trim();
   if (!n) return { station: '', address: '', confidence: 0 };
@@ -5081,6 +5150,8 @@ function resolveSiteAddressesForGroup(group){
     }
   }
   const label = group.site || '';
+  const exact = exactRouteSplit(label);
+  if (exact) return out(resolveHalf(exact.pickup, true), resolveHalf(exact.delivery, true));
   const splitMatch = label.match(/^(.*?)\s+to\s+(.*)$/i);
   if (splitMatch) return out(resolveHalf(splitMatch[1]), resolveHalf(splitMatch[2]));
   return out({ station: '', address: '', confidence: 0 }, resolveHalf(label));
@@ -5285,6 +5356,13 @@ function renderPlanDashboardInner(startDate, endDate){
         ${knownSites.map(s => `<option value="${escapeHtmlSafe(s.key)}" ${siteLabelFor(s)===g.site ? 'selected' : ''}>${escapeHtmlSafe(s.label)}</option>`).join('')}
         <option value="__custom__">+ Custom site...</option>
       </select>
+      ${(() => { const h = exactRouteSplit(g.site) || {pickup:'', delivery:''};
+        return `<div class="route-pick" onchange="handleRoutePick('${gk}', this)">
+        <div class="report-stat-label" style="text-align:left;">Pickup</div>
+        <input class="plan-cell-input" list="locDatalist" data-role="pick" placeholder="Type to search…" value="${escapeHtmlSafe(h.pickup)}">
+        <div class="report-stat-label" style="text-align:left;">Delivery</div>
+        <input class="plan-cell-input" list="locDatalist" data-role="drop" placeholder="Type to search…" value="${escapeHtmlSafe(h.delivery)}">
+      </div>`; })()}
       <select class="plan-cell-input" onchange="handleCompanySelectChange('${gk}', this)">
         ${!g.company ? '<option value="" selected>Select co...</option>' : ''}
         ${companyOptions}
@@ -5412,6 +5490,7 @@ function renderPlanDashboardInner(startDate, endDate){
     </div>`;
 
   bodyEl.innerHTML = `
+    ${locationDatalistHtml()}
     ${summaryHtml}
     ${addDriverSelectHtml}
     ${filterHtml}

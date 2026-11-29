@@ -278,6 +278,12 @@
     align-items:flex-start; justify-content:center; padding:16px; overflow-y:auto;
   }
   .modal-overlay.show{display:flex;}
+  #addrSyncModal{ z-index:200; } /* must sit ABOVE the Address book window it was opened from */
+  .app-toast{ position:fixed; left:50%; bottom:24px; transform:translateX(-50%); z-index:300; max-width:92vw;
+    padding:14px 18px; border-radius:10px; font-weight:600; font-size:14px; box-shadow:0 6px 24px rgba(0,0,0,.5);
+    border:1px solid; display:flex; gap:10px; align-items:center; }
+  .app-toast.ok{ background:#0f3d24; color:#4ade80; border-color:#16a34a; }
+  .app-toast.err{ background:#4a1414; color:#fca5a5; border-color:#ef4444; }
   .modal-box{
     background:var(--panel); border:1px solid var(--border2); border-radius:12px;
     max-width:600px; width:100%; margin-top:40px; padding:20px; max-height:85vh; overflow-y:auto;
@@ -1268,6 +1274,16 @@ function exportAddressBookExcel(){
 // never touched. Entries missing from the file are only deleted if asked.
 let addrSyncPlan = null;
 
+function showToast(message, kind){
+  const old = document.getElementById('appToast'); if (old) old.remove();
+  const t = document.createElement('div');
+  t.id = 'appToast'; t.className = 'app-toast ' + (kind === 'err' ? 'err' : 'ok');
+  t.innerHTML = `<span>${kind === 'err' ? '⚠️' : '✅'}</span><span>${escapeHtmlSafe(message)}</span><button type="button" style="background:none;border:none;color:inherit;font-size:16px;cursor:pointer;" onclick="this.parentNode.remove()">✕</button>`;
+  document.body.appendChild(t);
+  setTimeout(() => { if (t.parentNode) t.remove(); }, kind === 'err' ? 15000 : 8000);
+}
+function addrSyncSetStatus(msg){ const st = document.getElementById('newAddrStatus'); if (st) st.textContent = msg; }
+
 function syncCell(row, name){
   const key = Object.keys(row).find(k => k.trim().toLowerCase() === name.toLowerCase());
   const v = key === undefined ? '' : row[key];
@@ -1330,20 +1346,23 @@ function handleAddrSyncUpload(event){
   const file = event.target.files && event.target.files[0];
   event.target.value = '';
   if (!file) return;
-  if (typeof XLSX === 'undefined') { alert('Excel reading isn\'t available right now — check your connection and try again.'); return; }
+  if (typeof XLSX === 'undefined') { showToast('Excel reading isn\'t available right now — check your connection and try again.', 'err'); return; }
+  addrSyncSetStatus(`Reading ${file.name || 'your file'}…`);
   const reader = new FileReader();
+  reader.onerror = () => { addrSyncSetStatus(''); showToast('Could not read that file. Try downloading a fresh copy and uploading again.', 'err'); };
   reader.onload = e => {
     try {
       const wb = XLSX.read(e.target.result, { type: 'array' });
       const find = n => wb.SheetNames.find(x => x.trim().toLowerCase() === n.toLowerCase());
       const locName = find('All Locations'), laneName = find('Lane Rates');
-      if (!locName && !laneName) { alert('This doesn\'t look like the address book workbook — it needs an "All Locations" and/or a "Lane Rates" tab. Use "Download Excel" first, edit that file, then upload it.'); return; }
+      if (!locName && !laneName) { addrSyncSetStatus(''); showToast('That doesn\'t look like the address book workbook — it needs an "All Locations" and/or a "Lane Rates" tab. Use Download Excel first, edit that file, then upload it.', 'err'); return; }
       const rowsOf = n => n ? XLSX.utils.sheet_to_json(wb.Sheets[n], { defval: '' }) : null;
       const locRows = rowsOf(locName), laneRows = rowsOf(laneName);
       addrSyncPlan = computeAddressSync(locRows || [], laneRows || [], locRows ? customAddressCache : [], laneRows ? customRatesCache : []);
       renderAddrSync();
       document.getElementById('addrSyncModal').classList.add('show');
-    } catch (err) { alert('Could not read that file — ' + err.message); }
+      addrSyncSetStatus('File read — review the changes in the window, then tap Save.');
+    } catch (err) { addrSyncSetStatus(''); showToast('Could not read that file — ' + err.message, 'err'); }
   };
   reader.readAsArrayBuffer(file);
 }
@@ -1374,7 +1393,7 @@ function renderAddrSync(){
       <details style="margin-top:6px;"><summary class="tonnage-hint" style="cursor:pointer;">Show which</summary><div class="tonnage-hint">
         ${P.locs.remove.map(x => '📍 ' + e(x.name)).join('<br>')}${P.locs.remove.length && P.lanes.remove.length ? '<br>' : ''}${P.lanes.remove.map(x => '🛣️ ' + e(x.company) + ': ' + e(x.origin) + ' → ' + e(x.dest)).join('<br>')}
       </div></details></div>` : ''}
-    <button class="btn-secondary" id="addrSyncApplyBtn" onclick="applyAddrSync()">${total ? `✓ Save ${total} change${total === 1 ? '' : 's'} to the Sheet` : 'Nothing to save — Close'}</button>
+    <button class="btn-secondary" id="addrSyncApplyBtn" onclick="applyAddrSync()">${total ? `✓ Save ${total} change${total === 1 ? '' : 's'} to the Sheet` : '✓ Everything already matches — Close'}</button>
     <div id="addrSyncStatus" class="tonnage-hint"></div>`;
   if (!total && !removeCount) document.getElementById('addrSyncApplyBtn').onclick = () => closeModal('addrSyncModal');
 }
@@ -1398,11 +1417,27 @@ async function applyAddrSync(){
     st.textContent = `Saving ${done + failed.length + 1} of ${jobs.length}…`;
     try { await j.run(); done++; } catch (err) { failed.push(`${j.label} (${err.message})`); }
   }
-  await loadCustomAddresses(); await loadCustomRates();
-  populateCustomerDropdowns(); renderAddressBook();
+  let refreshFailed = false;
+  try { await loadCustomAddresses(); await loadCustomRates(); populateCustomerDropdowns(); renderAddressBook(); } catch (e) { refreshFailed = true; }
   addrSyncPlan = null;
-  document.getElementById('addrSyncBody').innerHTML = `<div class="empty-hint">✓ Saved ${done} change${done === 1 ? '' : 's'} to your Google Sheet.</div>` +
-    (failed.length ? `<div class="tonnage-hint" style="color:#f87171;">${failed.length} didn't go through:<br>${failed.map(escapeHtmlSafe).join('<br>')}<br>Upload the file again to retry just those.</div>` : '');
+  const body = document.getElementById('addrSyncBody');
+  const allOk = failed.length === 0;
+  body.innerHTML = `
+    <div style="text-align:center; padding:18px 8px;">
+      <div style="font-size:44px; line-height:1;">${allOk ? '✅' : (done ? '⚠️' : '❌')}</div>
+      <div style="font-size:18px; font-weight:700; margin:10px 0 4px; color:${allOk ? '#4ade80' : '#fca5a5'};">
+        ${allOk ? 'Update complete' : (done ? 'Finished with errors' : 'Nothing was saved')}</div>
+      <div class="tonnage-hint">${done} change${done === 1 ? '' : 's'} saved to your Google Sheet${failed.length ? ` · ${failed.length} failed` : ''}.</div>
+    </div>
+    ${failed.length ? `<div class="tonnage-hint" style="color:#fca5a5; border:1px solid rgba(239,68,68,.5); border-radius:8px; padding:10px;">
+      <strong>These didn't go through:</strong><br>${failed.map(escapeHtmlSafe).join('<br>')}<br><br>
+      Upload the same file again — it will only try the ones still missing.
+      ${failed.some(f => /not found|Unknown action|deleteCustomRate/i.test(f)) ? '<br>If a delete failed, the Apps Script may need the latest version deployed.' : ''}</div>` : ''}
+    ${refreshFailed ? '<div class="tonnage-hint">Saved, but the list couldn\'t refresh — close and reopen the Address book.</div>' : ''}
+    <button class="btn-secondary" style="margin-top:12px;" onclick="closeModal('addrSyncModal')">Close</button>`;
+  const summary = allOk ? `✓ Update complete — ${done} change${done === 1 ? '' : 's'} saved to your Google Sheet.` : `Finished: ${done} saved, ${failed.length} failed.`;
+  addrSyncSetStatus(summary);
+  showToast(summary, allOk ? 'ok' : 'err');
 }
 
 function cancelAddrEdit(){

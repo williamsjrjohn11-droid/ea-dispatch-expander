@@ -479,6 +479,7 @@
           <button class="btn-secondary" style="flex:1; margin:0;" onclick="document.getElementById('addrExcelInput').click()">📊 Import from Excel</button>
           <button class="btn-secondary" style="flex:1; margin:0;" onclick="document.getElementById('addrPhotoInput').click()">📷 Scan photo</button>
         </div>
+        <button class="btn-secondary" style="margin-top:8px;" onclick="exportAddressBookExcel()">📥 Export everything to Excel</button>
         <input type="file" id="addrExcelInput" accept=".xlsx,.xls,.csv" style="display:none" onchange="handleAddrExcelUpload(event)">
         <input type="file" id="addrPhotoInput" accept="image/*" capture="environment" style="display:none" onchange="handleAddrPhotoUpload(event)">
         <div id="addrImportPreview"></div>
@@ -1219,6 +1220,31 @@ async function deleteAddressEntry(index){
   } catch (e) {
     statusEl.textContent = 'Could not delete — check your connection and try again.';
   }
+}
+
+// Downloads every location and lane rate the app knows right now — the
+// built-in Amrize list AND everything saved in the Google Sheet.
+function exportAddressBookExcel(){
+  if (typeof XLSX === 'undefined') { alert('Excel export isn\'t available right now — check your connection and try again.'); return; }
+  const locs = getUniqueLocations().map(l => ({
+    'Name': l.name, 'Address': l.address, 'Company': l.customer || '',
+    'Type': l.type === 'plant' ? 'Plant' : 'Site',
+    '$/ton': (l.rate_per_ton === null || l.rate_per_ton === undefined) ? '' : l.rate_per_ton,
+    'Hours': l.hours || '', 'Where it lives': l.custom ? 'Your Google Sheet' : 'Built-in (Amrize)'
+  }));
+  const pairs = ADDRESS_BOOK.map(r => ({
+    'Pickup': r['Shipping Station'], 'Pickup address': r['Shipping Address'],
+    'Delivery plant': r['Amrize RMX Plant Name'], 'Delivery address': r['Destination Address']
+  }));
+  const lanes = RATE_TABLE.map(r => ({ 'Company': defaultCustomerLabel, 'Pickup': r.origin, 'Delivery': r.plant_name, 'Plant code': r.plant_code || '', '$/ton': r.rate_per_ton, 'Where it lives': 'Built-in (Amrize)' }))
+    .concat(customRatesCache.map(r => ({ 'Company': r.company, 'Pickup': r.origin_name, 'Delivery': r.destination_name, 'Plant code': '', '$/ton': r.rate_per_ton, 'Where it lives': 'Your Google Sheet' })));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(locs), 'All Locations');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(pairs), 'Amrize Pairs');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(lanes), 'Lane Rates');
+  XLSX.writeFile(wb, `EA_Address_Book_${localDateKey(new Date())}.xlsx`);
+  const st = document.getElementById('newAddrStatus');
+  if (st) st.textContent = `✓ Exported ${locs.length} locations and ${lanes.length} lane rates.`;
 }
 
 function cancelAddrEdit(){

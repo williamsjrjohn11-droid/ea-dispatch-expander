@@ -4140,11 +4140,27 @@ async function openDispatchPlan(){
   await loadDispatchPlanData();
 }
 
+// Saves for the same column run one at a time, in order. Two quick edits in a
+// row (tabbing through cells) used to race: the second save went out before the
+// first one finished and could create a second copy of the same entry.
+const planSaveChains = {};
+function withGroupLock(groupKey, fn){
+  const prev = planSaveChains[groupKey] || Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  planSaveChains[groupKey] = run;
+  run.finally(() => { if (planSaveChains[groupKey] === run) delete planSaveChains[groupKey]; }).catch(() => {});
+  return run;
+}
+let planLoadSeq = 0;
+
 async function loadDispatchPlanData(){
   const bodyEl = document.getElementById('planDashboardBody');
   const projEl = document.getElementById('planProjectionBody');
-  bodyEl.innerHTML = '<div class="plan-loading">Loading...</div>';
-  projEl.innerHTML = '<div class="plan-loading">Loading...</div>';
+  const mySeq = ++planLoadSeq;
+  // Only show the "Loading..." placeholder the first time. After that the grid
+  // stays on screen and quietly refreshes in place (no blank flash, no jump).
+  if (!bodyEl.querySelector('.plan-table')) bodyEl.innerHTML = '<div class="plan-loading">Loading...</div>';
+  if (!projEl.firstElementChild || projEl.querySelector('.plan-loading')) projEl.innerHTML = '<div class="plan-loading">Loading...</div>';
 
   const startDate = document.getElementById('planFilterStart').value;
   const endDate = document.getElementById('planFilterEnd').value;
@@ -4161,6 +4177,7 @@ async function loadDispatchPlanData(){
       fetchBridge('getCompletionValue', { startDate: fetchStart, endDate }),
       loadWorkFor()
     ]);
+    if (mySeq !== planLoadSeq) return; // a newer refresh is already on its way
     planCache = planData.plans || [];
     planCompletionCache = compData.completion || {};
     // Drop drafts that now exist for real — matched by group_id, once the
@@ -4221,9 +4238,12 @@ function buildPlanGroups(startDate, endDate){
 }
 
 function addDraftRow(){
-  const key = 'draft_' + Date.now();
+  // The permanent group id is minted HERE (not by the server on first save) so
+  // every save for this column — even several fired back to back — carries the
+  // same id and can never split into duplicate columns.
+  const key = 'grp_' + (window.crypto && crypto.randomUUID ? crypto.randomUUID() : (Date.now() + '_' + Math.random().toString(16).slice(2)));
   planDraftGroups.push({
-    key, group_id: null, date: formatDateKey(new Date()), site: '', company: '',
+    key, group_id: key, date: formatDateKey(new Date()), site: '', company: '',
     rate_per_ton: 0, tons_per_load: 25, rate_per_load: 0, weeks_fsc: 0,
     product: '', time: '', drivers: {}
   });
@@ -4366,7 +4386,12 @@ async function handleSiteSelectChange(groupKey, selectEl){
   }
 }
 
-async function pushGroupFields(group){
+function pushGroupFields(group){
+  return withGroupLock(group.key, () => pushGroupFieldsInner(group));
+}
+async function pushGroupFieldsInner(group){
+  // Re-read the column: an earlier queued save may have added drivers since.
+  group = findGroup(group.key) || group;
   const driverEntries = Object.entries(group.drivers);
   if (driverEntries.length === 0) {
     // Nothing saved yet for this row — just keep it in the draft until a
@@ -4406,7 +4431,10 @@ async function handleCompanySelectChange(groupKey, selectEl){
 
 // Called when picking a driver from a row's "+ driver" select — adds them to
 // that row with 0 loads, ready to type into immediately.
-async function addDriverToGroup(groupKey, driverName){
+function addDriverToGroup(groupKey, driverName){
+  return withGroupLock(groupKey, () => addDriverToGroupInner(groupKey, driverName));
+}
+async function addDriverToGroupInner(groupKey, driverName){
   if (!driverName) return;
   const group = findGroup(groupKey);
   if (!group) {
@@ -4461,7 +4489,10 @@ async function addDriverToGroup(groupKey, driverName){
 }
 
 // Called on blur of a driver's "Assigned" cell.
-async function syncDriverAssigned(groupKey, driverName, rawValue){
+function syncDriverAssigned(groupKey, driverName, rawValue){
+  return withGroupLock(groupKey, () => syncDriverAssignedInner(groupKey, driverName, rawValue));
+}
+async function syncDriverAssignedInner(groupKey, driverName, rawValue){
   const group = findGroup(groupKey);
   if (!group) return;
   const loadsToGive = parseFloat(rawValue) || 0;
@@ -5168,6 +5199,16 @@ function pushDayToExpander(){
 }
 
 function renderPlanDashboard(startDate, endDate){
+  // Keep the user's place: re-drawing the grid must not jump back to the top/left.
+  const box = document.querySelector('#dispatchPlanModal .modal-box');
+  const top = box ? box.scrollTop : 0;
+  const wrapLeft = (document.querySelector('#planDashboardBody .plan-table-wrap') || {}).scrollLeft || 0;
+  renderPlanDashboardInner(startDate, endDate);
+  if (box) box.scrollTop = top;
+  const w = document.querySelector('#planDashboardBody .plan-table-wrap');
+  if (w) w.scrollLeft = wrapLeft;
+}
+function renderPlanDashboardInner(startDate, endDate){
   const bodyEl = document.getElementById('planDashboardBody');
   const groups = buildPlanGroups(startDate, endDate); // one per site/company/date — now rendered as COLUMNS
   const rows = buildDriverDayRows(groups); // one per driver/date — now rendered as ROWS

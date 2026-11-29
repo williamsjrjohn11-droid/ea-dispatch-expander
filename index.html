@@ -750,6 +750,94 @@ function openAddressBook(){
   populateCustomerDropdowns();
   renderAddressBook();
 }
+// ---------- "Drives for" column (Earth Angels / Star Hall / Owner Operator / ...) ----------
+// One choice per driver per day, saved in the Sheet (DriverWorkFor tab); the
+// dropdown choices live in the WorkForOptions tab so a "+ Add new…" shows up everywhere.
+let workForOptions = ['Earth Angels', 'Star Hall', 'Owner Operator'];
+let workForMap = {};        // 'driver|date' -> choice
+let workForFilter = '';     // '' = everyone, '__none__' = not set, otherwise a choice name
+const WF_NOT_SET = 'Not set';
+
+async function loadWorkFor(){
+  try {
+    const d = await fetchBridge('getWorkFor');
+    if (d.options && d.options.length) workForOptions = d.options;
+    workForMap = {};
+    (d.assignments || []).forEach(a => { workForMap[a.driver + '|' + a.date] = a.works_for; });
+  } catch (e) { /* keep whatever we had; the column just shows blanks */ }
+}
+function workForOf(driver, date){ return workForMap[driver + '|' + date] || ''; }
+
+function workForSelectHtml(driver, date){
+  const cur = workForOf(driver, date);
+  const opts = workForOptions.slice();
+  if (cur && !opts.includes(cur)) opts.push(cur); // a choice saved before it was in the list
+  const jsDriver = escapeHtmlSafe(driver).replace(/'/g, "\\'");
+  return `<select class="plan-add-driver-select" style="min-width:118px; ${cur ? 'color:var(--text);' : ''}" onchange="handleWorkForChange('${jsDriver}','${date}', this)">
+    <option value="">— select —</option>
+    ${opts.map(o => `<option value="${escapeHtmlSafe(o)}" ${o === cur ? 'selected' : ''}>${escapeHtmlSafe(o)}</option>`).join('')}
+    <option value="__add__">＋ Add new…</option>
+  </select>`;
+}
+
+async function handleWorkForChange(driver, date, selectEl){
+  let value = selectEl.value;
+  const redraw = () => renderPlanDashboard(document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value);
+  try {
+    if (value === '__add__') {
+      const name = (window.prompt('New choice for the "Drives for" list (e.g. a company name):') || '').trim();
+      if (!name) { redraw(); return; }
+      const existing = workForOptions.find(o => o.toLowerCase() === name.toLowerCase());
+      if (existing) { value = existing; }
+      else {
+        await fetchBridge('addWorkForOption', { name });
+        workForOptions.push(name);
+        value = name;
+      }
+    }
+    await fetchBridge('saveWorkFor', { driver, date, worksFor: value });
+    if (value) workForMap[driver + '|' + date] = value; else delete workForMap[driver + '|' + date];
+  } catch (e) {
+    alert('Could not save — check your connection and try again.');
+  }
+  redraw();
+}
+
+function setWorkForFilter(val){
+  workForFilter = val;
+  renderPlanDashboard(document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value);
+}
+function rowMatchesWorkForFilter(row){
+  if (!workForFilter) return true;
+  const v = workForOf(row.driver, row.date);
+  return workForFilter === '__none__' ? !v : v === workForFilter;
+}
+
+// Loads and $ for every driver/date row, rolled up by "drives for" choice.
+// Always covers ALL rows in the date range (the filter only hides rows in the grid).
+function workForSubtotals(groups, rows){
+  const by = {}; let loads = 0, dollars = 0;
+  rows.forEach(row => {
+    const key = workForOf(row.driver, row.date) || WF_NOT_SET;
+    if (!by[key]) by[key] = { drivers: new Set(), loads: 0, dollars: 0 };
+    groups.forEach(g => {
+      if (g.date !== row.date) return;
+      const d = g.drivers[row.driver];
+      if (!d) return;
+      const l = Number(d.loads_to_give) || 0;
+      const $ = l * computedRatePerLoad(g);
+      by[key].loads += l; by[key].dollars += $; loads += l; dollars += $;
+    });
+    by[key].drivers.add(row.driver);
+  });
+  const order = workForOptions.concat([WF_NOT_SET]);
+  const keys = Object.keys(by).sort((a, b) => {
+    const ia = order.indexOf(a), ib = order.indexOf(b);
+    return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib) || a.localeCompare(b);
+  });
+  return { keys, by, loads, dollars };
+}
+
 // ---------- Days-off banner + calendar screen ----------
 function fmtOffDay(key){
   return new Date(key + 'T00:00:00').toLocaleDateString('en-US', { weekday: 'short', month: 'numeric', day: 'numeric' });
@@ -3159,6 +3247,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (dateInput) dateInput.value = new Date().toISOString().slice(0, 10);
   refreshDrivers();
   loadTimeOff().then(() => { renderDriverAssignment(); });
+  loadWorkFor();
   loadCustomAddresses();
   loadCustomRates();
 });
@@ -4026,7 +4115,8 @@ async function loadDispatchPlanData(){
 
     const [planData, compData] = await Promise.all([
       fetchBridge('getPlannedLoads', { startDate: fetchStart, endDate }),
-      fetchBridge('getCompletionValue', { startDate: fetchStart, endDate })
+      fetchBridge('getCompletionValue', { startDate: fetchStart, endDate }),
+      loadWorkFor()
     ]);
     planCache = planData.plans || [];
     planCompletionCache = compData.completion || {};
@@ -5159,7 +5249,8 @@ function renderPlanDashboard(startDate, endDate){
   const subLabelRow = groups.map(() => '<th>Dispatched</th><th>Assigned $</th>').join('');
 
   // ---- Data rows — one per driver/date ----
-  const bodyRows = rows.map(row => {
+  const visibleRows = rows.filter(rowMatchesWorkForFilter);
+  const bodyRows = visibleRows.map(row => {
     let rowTotal = 0;
     const cells = groups.map(g => {
       if (g.date !== row.date) return '<td class="plan-empty">–</td><td class="plan-empty">–</td>';
@@ -5178,7 +5269,7 @@ function renderPlanDashboard(startDate, endDate){
     const nameCell = rowOff
       ? `<td style="color:var(--red);">${escapeHtmlSafe(row.driver)}<br><span style="font-size:10px;">🚫 OFF${rowOff.reason ? ' — ' + escapeHtmlSafe(rowOff.reason) : ''}</span></td>`
       : `<td>${escapeHtmlSafe(row.driver)}</td>`;
-    return `<tr>${nameCell}<td>${escapeHtmlSafe(row.date)}</td>${cells}<td class="plan-computed">${fmtMoney(rowTotal)}</td><td><span class="remove-driver-icon" title="Delete ${escapeHtmlSafe(row.driver)}'s whole row" onclick="deleteDriverDayRow('${escapeHtmlSafe(row.driver).replace(/'/g,"\\'")}','${row.date}')">🗑️</span></td></tr>`;
+    return `<tr>${nameCell}<td>${escapeHtmlSafe(row.date)}</td><td>${workForSelectHtml(row.driver, row.date)}</td>${cells}<td class="plan-computed">${fmtMoney(rowTotal)}</td><td><span class="remove-driver-icon" title="Delete ${escapeHtmlSafe(row.driver)}'s whole row" onclick="deleteDriverDayRow('${escapeHtmlSafe(row.driver).replace(/'/g,"\\'")}','${row.date}')">🗑️</span></td></tr>`;
   }).join('');
 
   // ---- Bottom check row — dispatched vs. the site's own declared order
@@ -5206,13 +5297,31 @@ function renderPlanDashboard(startDate, endDate){
   }).join('');
   const grandTotal = groups.reduce((sum, g) => sum + computedRowTotal(g), 0);
 
+  const wfOptsForFilter = workForOptions.slice();
+  Object.values(workForMap).forEach(v => { if (v && !wfOptsForFilter.includes(v)) wfOptsForFilter.push(v); });
+  const filterHtml = `<select class="plan-add-driver-select" style="margin-bottom:12px;" onchange="setWorkForFilter(this.value)">
+    <option value="" ${workForFilter === '' ? 'selected' : ''}>Show: everyone</option>
+    ${wfOptsForFilter.map(o => `<option value="${escapeHtmlSafe(o)}" ${workForFilter === o ? 'selected' : ''}>Show only: ${escapeHtmlSafe(o)}</option>`).join('')}
+    <option value="__none__" ${workForFilter === '__none__' ? 'selected' : ''}>Show only: Not set</option>
+  </select>`;
+  const wf = workForSubtotals(groups, rows);
+  const subtotalsHtml = `
+    <div class="plan-table-wrap" style="margin-top:14px;">
+      <table class="plan-table">
+        <thead><tr><th style="text-align:left;">Drives for</th><th>Drivers</th><th>Loads</th><th>Assigned $</th></tr></thead>
+        <tbody>${wf.keys.map(k => `<tr><td style="text-align:left;">${escapeHtmlSafe(k)}</td><td>${wf.by[k].drivers.size}</td><td>${wf.by[k].loads}</td><td class="plan-computed">${fmtMoney(wf.by[k].dollars)}</td></tr>`).join('')}</tbody>
+        <tfoot><tr><td style="text-align:left;">Grand total</td><td></td><td>${wf.loads}</td><td>${fmtMoney(wf.dollars)}</td></tr></tfoot>
+      </table>
+    </div>`;
+
   bodyEl.innerHTML = `
     ${summaryHtml}
     ${addDriverSelectHtml}
+    ${filterHtml}
     <div class="plan-table-wrap">
       <table class="plan-table">
         <thead>
-          <tr><th rowspan="6">Driver</th><th rowspan="6">Date</th>${siteHeaderRow}<th rowspan="6">Total $</th><th rowspan="6">Delete</th></tr>
+          <tr><th rowspan="6">Driver</th><th rowspan="6">Date</th><th rowspan="6">Drives for</th>${siteHeaderRow}<th rowspan="6">Total $</th><th rowspan="6">Delete</th></tr>
           <tr>${rateHeaderRow}</tr>
           <tr>${rateLoadHeaderRow}</tr>
           <tr>${productTimeHeaderRow}</tr>
@@ -5220,9 +5329,11 @@ function renderPlanDashboard(startDate, endDate){
           <tr>${subLabelRow}</tr>
         </thead>
         <tbody>${bodyRows}</tbody>
-        <tfoot><tr><td colspan="2">All drivers</td>${checkCells}<td>${fmtMoney(grandTotal)}</td><td></td></tr></tfoot>
+        <tfoot><tr><td colspan="3">All drivers</td>${checkCells}<td>${fmtMoney(grandTotal)}</td><td></td></tr></tfoot>
       </table>
     </div>
+    ${workForFilter ? '<div class="empty-hint" style="margin-top:6px;">Filter on — the grid shows only some rows; the totals below still cover everyone.</div>' : ''}
+    ${subtotalsHtml}
     <div class="empty-hint">Type directly into any cell — it saves when you tap away. Rate/Load is yours to set (a "based off" hint shows Tons/Load × Rate/Ton for reference). Set "Order size" on a site to check dispatched loads against it — green when it matches, amber when short, red when over. Leave it blank to skip the check.</div>
   `;
 }
@@ -5287,8 +5398,8 @@ function exportPlanExcel(){
 
   // Two summary rows up top — the site's own declared order size, and what's
   // actually been dispatched so far — before the per-driver breakdown.
-  const targetRow = { 'Driver': '', 'Date': 'TARGET QTY' };
-  const dispatchedTotalRow = { 'Driver': '', 'Date': 'DISPATCHED TOTAL' };
+  const targetRow = { 'Driver': '', 'Date': 'TARGET QTY', 'Drives for': '' };
+  const dispatchedTotalRow = { 'Driver': '', 'Date': 'DISPATCHED TOTAL', 'Drives for': '' };
   groups.forEach(g => {
     targetRow[`${siteLabel(g)} Dispatched`] = (g.target_quantity !== null && g.target_quantity !== undefined) ? g.target_quantity : '';
     targetRow[`${siteLabel(g)} Assigned $`] = '';
@@ -5301,7 +5412,7 @@ function exportPlanExcel(){
   dispatchedTotalRow['Total $'] = '';
 
   const sheetData = [targetRow, dispatchedTotalRow, ...rows.map(row => {
-    const out = { 'Driver': row.driver, 'Date': row.date };
+    const out = { 'Driver': row.driver, 'Date': row.date, 'Drives for': workForOf(row.driver, row.date) };
     let total = 0;
     groups.forEach(g => {
       if (g.date !== row.date) return;
@@ -5319,6 +5430,10 @@ function exportPlanExcel(){
   const ws = XLSX.utils.json_to_sheet(sheetData);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Dispatch Plan');
+  const wfx = workForSubtotals(groups, rows);
+  const wfSheet = wfx.keys.map(k => ({ 'Drives for': k, 'Drivers': wfx.by[k].drivers.size, 'Loads': wfx.by[k].loads, 'Assigned $': Math.round(wfx.by[k].dollars * 100) / 100 }));
+  wfSheet.push({ 'Drives for': 'GRAND TOTAL', 'Drivers': '', 'Loads': wfx.loads, 'Assigned $': Math.round(wfx.dollars * 100) / 100 });
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(wfSheet), 'By Group');
   XLSX.writeFile(wb, `EA_Dispatch_Plan_${startDate}_to_${endDate}.xlsx`);
 }
 
@@ -5353,8 +5468,12 @@ function exportPlanPDF(){
       total += dollars;
       return `<td>${d ? dispatched : '–'}</td><td>${d ? fmtMoney(dollars) : '–'}</td>`;
     }).join('');
-    return `<tr><td>${escapeHtmlSafe(row.driver)}</td><td>${escapeHtmlSafe(row.date)}</td>${cells}<td>${fmtMoney(total)}</td></tr>`;
+    return `<tr><td>${escapeHtmlSafe(row.driver)}</td><td>${escapeHtmlSafe(row.date)}</td><td>${escapeHtmlSafe(workForOf(row.driver, row.date))}</td>${cells}<td>${fmtMoney(total)}</td></tr>`;
   }).join('');
+  const wfp = workForSubtotals(groups, rows);
+  const wfPdfHtml = `<table style="width:auto; min-width:360px;"><tr><th style="text-align:left;">Drives for</th><th>Drivers</th><th>Loads</th><th>Assigned $</th></tr>
+    ${wfp.keys.map(k => `<tr><td style="text-align:left;">${escapeHtmlSafe(k)}</td><td>${wfp.by[k].drivers.size}</td><td>${wfp.by[k].loads}</td><td>${fmtMoney(wfp.by[k].dollars)}</td></tr>`).join('')}
+    <tr><th style="text-align:left;">Grand total</th><th></th><th>${wfp.loads}</th><th>${fmtMoney(wfp.dollars)}</th></tr></table>`;
 
   const printWindow = window.open('', '_blank');
   if (!printWindow) { alert('Could not open the print preview — check that popups are allowed for this site.'); return; }
@@ -5377,12 +5496,14 @@ function exportPlanPDF(){
       <h1>Earth Angels Express — Dispatch Plan</h1>
       <h2>${startDate} to ${endDate} · generated ${new Date().toLocaleString()}</h2>
       <table>
-        <tr><th rowspan="2">Driver</th><th rowspan="2">Date</th>${siteHeaderRow}<th rowspan="2">Total $</th></tr>
+        <tr><th rowspan="2">Driver</th><th rowspan="2">Date</th><th rowspan="2">Drives for</th>${siteHeaderRow}<th rowspan="2">Total $</th></tr>
         <tr>${subLabelRow}</tr>
-        <tr><td colspan="2">Order size</td>${targetCells}<td></td></tr>
-        <tr><td colspan="2">Check</td>${checkCells}<td></td></tr>
+        <tr><td colspan="3">Order size</td>${targetCells}<td></td></tr>
+        <tr><td colspan="3">Check</td>${checkCells}<td></td></tr>
         ${rowsHtml}
       </table>
+      <h2 style="margin-top:22px;">Totals by who they drive for</h2>
+      ${wfPdfHtml}
     </body>
     </html>
   `);

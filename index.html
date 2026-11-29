@@ -471,6 +471,17 @@
     </div>
   </div>
 
+  <div class="modal-overlay" id="workForModal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2>Edit "Drives for" choices</h2>
+        <button class="modal-close" onclick="closeModal('workForModal')">Close</button>
+      </div>
+      <div class="tonnage-hint" style="margin-bottom:10px;">Delete a choice you no longer want. Any driver/day set to it goes back to "Not set".</div>
+      <div id="workForList"></div>
+    </div>
+  </div>
+
   <div class="modal-overlay" id="timeOffModal">
     <div class="modal-box">
       <div class="modal-head">
@@ -777,6 +788,7 @@ function workForSelectHtml(driver, date){
     <option value="">— select —</option>
     ${opts.map(o => `<option value="${escapeHtmlSafe(o)}" ${o === cur ? 'selected' : ''}>${escapeHtmlSafe(o)}</option>`).join('')}
     <option value="__add__">＋ Add new…</option>
+    <option value="__edit__">🗑 Delete a choice…</option>
   </select>`;
 }
 
@@ -784,6 +796,7 @@ async function handleWorkForChange(driver, date, selectEl){
   let value = selectEl.value;
   const redraw = () => renderPlanDashboard(document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value);
   try {
+    if (value === '__edit__') { openWorkForEditor(); redraw(); return; }
     if (value === '__add__') {
       const name = (window.prompt('New choice for the "Drives for" list (e.g. a company name):') || '').trim();
       if (!name) { redraw(); return; }
@@ -801,6 +814,36 @@ async function handleWorkForChange(driver, date, selectEl){
     alert('Could not save — check your connection and try again.');
   }
   redraw();
+}
+
+function openWorkForEditor(){
+  renderWorkForEditor();
+  document.getElementById('workForModal').classList.add('show');
+}
+function renderWorkForEditor(){
+  const box = document.getElementById('workForList');
+  if (!workForOptions.length) { box.innerHTML = '<div class="tonnage-hint">No choices left.</div>'; return; }
+  box.innerHTML = workForOptions.map((o, i) => {
+    const n = Object.values(workForMap).filter(v => v === o).length;
+    return `<div style="display:flex; align-items:center; gap:10px; padding:10px; margin-bottom:6px; background:var(--panel2); border:1px solid var(--border2); border-radius:8px;">
+      <div style="flex:1;"><strong>${escapeHtmlSafe(o)}</strong><div class="tonnage-hint">${n} driver-day${n===1?'':'s'} using it</div></div>
+      <button class="modal-close" style="color:#f87171;" onclick="deleteWorkForChoice(${i})">Delete</button>
+    </div>`;
+  }).join('');
+}
+async function deleteWorkForChoice(i){
+  const name = workForOptions[i];
+  if (name === undefined) return;
+  const n = Object.values(workForMap).filter(v => v === name).length;
+  if (!confirm(`Delete "${name}"?` + (n ? `\n\n${n} driver-day${n===1?'':'s'} set to it will go back to "Not set".` : ''))) return;
+  try {
+    await fetchBridge('deleteWorkForOption', { name });
+    workForOptions = workForOptions.filter(o => o !== name);
+    Object.keys(workForMap).forEach(k => { if (workForMap[k] === name) delete workForMap[k]; });
+    if (workForFilter === name) workForFilter = '';
+  } catch (e) { alert('Could not delete — check your connection and try again.'); return; }
+  renderWorkForEditor();
+  renderPlanDashboard(document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value);
 }
 
 function setWorkForFilter(val){

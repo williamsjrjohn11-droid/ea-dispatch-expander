@@ -278,7 +278,7 @@
     align-items:flex-start; justify-content:center; padding:16px; overflow-y:auto;
   }
   .modal-overlay.show{display:flex;}
-  #addrSyncModal{ z-index:200; } /* must sit ABOVE the Address book window it was opened from */
+  #addrSyncModal, #newRouteModal{ z-index:200; } /* must sit ABOVE the Address book window it was opened from */
   .app-toast{ position:fixed; left:50%; bottom:24px; transform:translateX(-50%); z-index:300; max-width:92vw;
     padding:14px 18px; border-radius:10px; font-weight:600; font-size:14px; box-shadow:0 6px 24px rgba(0,0,0,.5);
     border:1px solid; display:flex; gap:10px; align-items:center; }
@@ -517,6 +517,30 @@
       </div>
       <div class="tonnage-hint" style="margin-bottom:10px;">Delete a choice you no longer want. Any driver/day set to it goes back to "Not set".</div>
       <div id="workForList"></div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="newRouteModal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2>New route</h2>
+        <button class="modal-close" onclick="closeModal('newRouteModal')">Close</button>
+      </div>
+      <div class="tonnage-hint" style="margin-bottom:10px;">Pick where the load is picked up and where it goes. It's saved as a lane rate, so it shows up in the site dropdown next time and the Expander gets both addresses.</div>
+      <datalist id="routeLocList"></datalist>
+      <label>Company</label>
+      <select class="search-input" id="rtCompany" style="margin-bottom:10px;"></select>
+      <label>Pickup</label>
+      <input class="search-input" id="rtPick" list="routeLocList" placeholder="Type to search the address book…" oninput="routeCheckNames()" style="margin-bottom:6px;">
+      <input class="search-input" id="rtPickAddr" placeholder="New place — enter its address" style="display:none; margin-bottom:10px;">
+      <label>Delivery</label>
+      <input class="search-input" id="rtDrop" list="routeLocList" placeholder="Type to search the address book…" oninput="routeCheckNames()" style="margin-bottom:6px;">
+      <input class="search-input" id="rtDropAddr" placeholder="New place — enter its address" style="display:none; margin-bottom:10px;">
+      <label>Rate ($ per ton)</label>
+      <input class="search-input" id="rtRate" type="number" step="0.01" min="0" placeholder="e.g. 6.90" style="margin-bottom:10px;">
+      <button class="btn-secondary" id="rtSaveBtn" onclick="saveNewRoute()">✓ Save route and use it</button>
+      <div id="rtStatus" class="tonnage-hint"></div>
+      <button type="button" class="off-toggle" style="background:none;border:none;cursor:pointer;padding:0;color:var(--amber);margin-top:6px;" onclick="routeUsePlainText()">Just type a site name instead</button>
     </div>
   </div>
 
@@ -4681,15 +4705,85 @@ function getSiteOptions(company){
 // Handles the Site <select>: a known Amrize pair (auto-fills rate/ton from
 // the real rate table), a custom address for the current company, or
 // "+ Custom site..." for anything not in either list.
+// ---- New route window ----
+let newRouteGroupKey = null;
+function routeLocationNames(){ return new Map(getUniqueLocations().map(l => [(l.name || '').trim().toLowerCase(), l])); }
+function openNewRoute(groupKey){
+  const group = findGroup(groupKey);
+  if (!group) return;
+  newRouteGroupKey = groupKey;
+  const companies = getKnownCompanies();
+  const sel = document.getElementById('rtCompany');
+  sel.innerHTML = (group.company ? '' : '<option value="">Select company…</option>') +
+    companies.map(c => `<option value="${escapeHtmlSafe(c)}" ${c === group.company ? 'selected' : ''}>${escapeHtmlSafe(c)}</option>`).join('');
+  document.getElementById('routeLocList').innerHTML = getUniqueLocations().map(l => `<option value="${escapeHtmlSafe(l.name)}"></option>`).join('');
+  ['rtPick', 'rtDrop', 'rtPickAddr', 'rtDropAddr', 'rtRate'].forEach(id => { document.getElementById(id).value = ''; });
+  document.getElementById('rtStatus').textContent = '';
+  document.getElementById('rtSaveBtn').disabled = false;
+  routeCheckNames();
+  document.getElementById('newRouteModal').classList.add('show');
+}
+// Shows an address box for any name that isn't in the address book yet.
+function routeCheckNames(){
+  const names = routeLocationNames();
+  [['rtPick', 'rtPickAddr'], ['rtDrop', 'rtDropAddr']].forEach(([nameId, addrId]) => {
+    const v = document.getElementById(nameId).value.trim();
+    document.getElementById(addrId).style.display = (v && !names.has(v.toLowerCase())) ? 'block' : 'none';
+  });
+}
+function routeUsePlainText(){
+  const key = newRouteGroupKey;
+  closeModal('newRouteModal');
+  const name = window.prompt('Site description:');
+  if (name && name.trim() && key) syncGroupFields(key, { site: name.trim() });
+}
+async function saveNewRoute(){
+  const st = document.getElementById('rtStatus'), btn = document.getElementById('rtSaveBtn');
+  const company = document.getElementById('rtCompany').value;
+  const pick = document.getElementById('rtPick').value.trim(), drop = document.getElementById('rtDrop').value.trim();
+  const rateRaw = document.getElementById('rtRate').value.trim(), rate = parseFloat(rateRaw);
+  const names = routeLocationNames();
+  const pickNew = pick && !names.has(pick.toLowerCase()), dropNew = drop && !names.has(drop.toLowerCase());
+  const pickAddr = document.getElementById('rtPickAddr').value.trim(), dropAddr = document.getElementById('rtDropAddr').value.trim();
+  const fail = msg => { st.style.color = '#fca5a5'; st.textContent = msg; };
+  st.style.color = '';
+  if (!company) return fail('Pick the company first.');
+  if (!pick || !drop) return fail('Enter both a pickup and a delivery.');
+  if (pick.toLowerCase() === drop.toLowerCase()) return fail('Pickup and delivery are the same place — pick two different locations.');
+  if (pickNew && !pickAddr) return fail(`"${pick}" isn't in the address book yet — enter its address.`);
+  if (dropNew && !dropAddr) return fail(`"${drop}" isn't in the address book yet — enter its address.`);
+  if (rateRaw === '' || isNaN(rate) || rate < 0) return fail('Enter the rate in $ per ton (for example 6.90).');
+  const isDefault = company === defaultCustomerLabel;
+  btn.disabled = true; st.textContent = 'Saving…';
+  try {
+    if (pickNew) { await fetchBridge('saveCustomAddress', { stationName: pick, address: pickAddr, customer: company, locationType: 'plant' });
+      customAddressCache.push({ station_name: pick, address: pickAddr, customer: company, location_type: 'plant', rate_per_ton: null, hours: '' }); }
+    if (dropNew) { await fetchBridge('saveCustomAddress', { stationName: drop, address: dropAddr, customer: company, locationType: 'plant' });
+      customAddressCache.push({ station_name: drop, address: dropAddr, customer: company, location_type: 'plant', rate_per_ton: null, hours: '' }); }
+    if (!isDefault) {
+      await fetchBridge('saveCustomRate', { company, originName: pick, destinationName: drop, ratePerTon: rate });
+      const ex = customRatesCache.find(r => (r.company || '').toLowerCase() === company.toLowerCase() && (r.origin_name || '').toLowerCase() === pick.toLowerCase() && (r.destination_name || '').toLowerCase() === drop.toLowerCase());
+      if (ex) ex.rate_per_ton = rate; else customRatesCache.push({ company, origin_name: pick, destination_name: drop, rate_per_ton: rate });
+    }
+    const key = newRouteGroupKey, group = key && findGroup(key);
+    closeModal('newRouteModal');
+    if (group) {
+      if (group.company !== company) group.company = company;
+      await syncGroupFields(key, { site: `${pick} to ${drop}`, rate_per_ton: rate, company });
+    }
+    showToast(isDefault ? `Route set for this column: ${pick} → ${drop} at $${rate.toFixed(2)}/ton (Amrize lane rates are built in, so it wasn't saved as a lane).`
+                        : `Route saved: ${pick} → ${drop} at $${rate.toFixed(2)}/ton.`, 'ok');
+  } catch (e) {
+    btn.disabled = false;
+    fail('Could not save — ' + e.message + '. Nothing was changed; try again.');
+  }
+}
+
 async function handleSiteSelectChange(groupKey, selectEl){
   const val = selectEl.value;
   if (val === '__custom__') {
-    const name = window.prompt('Site description:');
-    if (!name || !name.trim()) {
-      renderPlanDashboard(document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value);
-      return;
-    }
-    await syncGroupFields(groupKey, { site: name.trim() });
+    renderPlanDashboard(document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value); // put the dropdown back
+    openNewRoute(groupKey);
     return;
   }
   if (!val) return;

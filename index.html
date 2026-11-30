@@ -2757,11 +2757,11 @@ function startMultiLoadFlow(items, fullText){
 
 function renderMultiLoadChips(){
   const container = document.getElementById('multiLoadChips');
-  container.innerHTML = multiLoadItems.map((f, i) => {
+  setHtmlIfChanged(container, multiLoadItems.map((f, i) => {
     const label = `${f.quantity || '?'} — ${f.product || 'load'} · ${f.pickupStation || f.pickupRaw || '?'} → ${f.deliveryStation || f.deliveryRaw || '?'}`;
     const saved = multiLoadSavedFlags[i] ? ' ✓' : '';
     return `<button class="strategy-btn ${i === activeMultiLoadIndex ? 'active' : ''}" onclick="loadMultiLoadItem(${i})">${escapeHtmlSafe(label)}${saved}</button>`;
-  }).join('');
+  }).join(''));
 
   const totalEl = document.getElementById('multiLoadTotal');
   if (totalEl) {
@@ -2820,6 +2820,17 @@ function loadMultiLoadItem(index){
   renderCombinedDriverMessages();
 }
 
+// Re-draws a panel ONLY when its HTML actually changed. Most re-draws happen on
+// every keystroke and produce exactly what's already on screen; tearing the
+// panel down and rebuilding it anyway is what made the screen flicker/blank.
+function setHtmlIfChanged(el, html){
+  if (!el) return false;
+  if (el._lastHtml === html && el._lastDom === el.innerHTML) return false;
+  el.innerHTML = html;
+  el._lastHtml = html; el._lastDom = el.innerHTML;
+  return true;
+}
+
 function renderFields(){
   const f = currentFields;
   const grid = document.getElementById('fieldGrid');
@@ -2843,7 +2854,7 @@ function renderFields(){
     ['date','Date', f.date, null]
   ];
 
-  grid.innerHTML = rows.map(([key,label,val,source]) => {
+  setHtmlIfChanged(grid, rows.map(([key,label,val,source]) => {
     const isLow = (key.startsWith('pickup') && f.pickupConfidence < 0.5) || (key.startsWith('delivery') && f.deliveryConfidence < 0.5);
     let badge = '';
     if(source === 'explicit') badge = '<span class="badge badge-text">typed in text</span>';
@@ -2861,7 +2872,7 @@ function renderFields(){
         placeholder="${placeholder}" oninput="updateField('${key}', this.value)">
       ${isAddressField ? `<div id="saveBtnContainer_${fieldPrefix}">${showSaveBtn ? saveButtonHtml(fieldPrefix) : ''}</div>` : ''}
     </div>`;
-  }).join('');
+  }).join(''));
 
   document.getElementById('fieldsPanel').style.display = 'block';
 }
@@ -2966,12 +2977,21 @@ function renderOutput(){
     ? '<span class="badge badge-review">review before sending</span>'
     : '<span class="badge badge-book">ready</span>';
 
+  const scrollY = window.scrollY;
   document.getElementById('assignPanel').style.display = 'block';
   document.getElementById('routePlanPanel').style.display = 'block';
-  document.getElementById('planResults').innerHTML = '';
-  if (window.routeMapInstance) { window.routeMapInstance.remove(); window.routeMapInstance = null; }
+  // The route plan only goes stale when something it depends on changes —
+  // not when, say, the material or a note is edited. Clearing it every time
+  // made the whole panel collapse and re-open on each keystroke.
+  const routeSig = [f.pickupAddress, f.deliveryAddress, f.pickupStation, f.deliveryStation, f.time, f.quantity, f.date, activeMultiLoadIndex].join('|');
+  if (routeSig !== renderOutput._routeSig) {
+    renderOutput._routeSig = routeSig;
+    document.getElementById('planResults').innerHTML = '';
+    if (window.routeMapInstance) { window.routeMapInstance.remove(); window.routeMapInstance = null; }
+  }
   renderDriverAssignment();
   renderCombinedDriverMessages();
+  if (Math.abs(window.scrollY - scrollY) > 1) window.scrollTo(window.scrollX, scrollY);
 }
 
 // Copies text to the clipboard. Uses the modern Clipboard API where available
@@ -3114,7 +3134,7 @@ function renderDriverAssignment(){
     return;
   }
 
-  list.innerHTML = driversCache.map(d => {
+  setHtmlIfChanged(list, driversCache.map(d => {
     const isOff = isDriverOffToday(d.name);
     const calOff = timeOffFor(d.name, dispatchDateKey());
     const offWhen = dispatchDateKey() === localDateKey(new Date()) ? 'today' : 'on ' + dispatchDateKey();
@@ -3143,7 +3163,7 @@ function renderDriverAssignment(){
         oninput="setAssignment('${safeName}', this.value)">
     </div>
   `;
-  }).join('');
+  }).join(''));
 
   updateTotals();
 }
@@ -3430,7 +3450,7 @@ function renderDriverMessages(){
   const f = currentFields;
   const dateLine = [f.dayName, f.date].filter(Boolean).join(' ');
 
-  container.innerHTML = assigned.map(d => {
+  setHtmlIfChanged(container, assigned.map(d => {
     const qty = assignments[d.name];
     const lines = [];
     lines.push(`Driver ${d.name}`);
@@ -3461,7 +3481,7 @@ function renderDriverMessages(){
 
     const msg = lines.join('\n');
     return driverMsgCardHtml('single', d.name, d.phone, `${d.name} — ${qty} load${qty==1?'':'s'} across 1 job`, msg, addressWarning([f]));
-  }).join('');
+  }).join(''));
 }
 
 // Combines every job a driver is assigned to (across the whole multi-load
@@ -3499,7 +3519,7 @@ function renderCombinedDriverMessages(){
   if (driverNames.length === 0) { panel.style.display = 'none'; return; }
   panel.style.display = 'block';
 
-  container.innerHTML = driverNames.map(driverName => {
+  setHtmlIfChanged(container, driverNames.map(driverName => {
     const jobs = driverJobs[driverName].sort((a, b) => a.idx - b.idx);
     const first = multiLoadItems[jobs[0].idx];
     const dateLine = [first.dayName, first.date].filter(Boolean).join(' ');
@@ -3530,7 +3550,7 @@ function renderCombinedDriverMessages(){
     return driverMsgCardHtml('combined', driverName, driverObj && driverObj.phone,
       `${driverName} — ${totalQty} load${totalQty === 1 ? '' : 's'} across ${jobs.length} job${jobs.length === 1 ? '' : 's'}`, msg,
       addressWarning(jobs.map(j => multiLoadItems[j.idx])));
-  }).join('');
+  }).join(''));
 }
 
 function copyDriverMsg(msgId){

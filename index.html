@@ -1367,50 +1367,93 @@ function handleAddrSyncUpload(event){
   reader.readAsArrayBuffer(file);
 }
 
+function syncCounts(){
+  const P = addrSyncPlan;
+  const n = a => a.filter(x => x.include).length;
+  return { save: n(P.locs.add) + n(P.locs.change) + n(P.lanes.add) + n(P.lanes.change), del: n(P.locs.remove) + n(P.lanes.remove) };
+}
+function refreshSyncButton(){
+  const c = syncCounts(), btn = document.getElementById('addrSyncApplyBtn');
+  if (!btn) return;
+  const parts = [];
+  if (c.save) parts.push(`Save ${c.save} change${c.save === 1 ? '' : 's'}`);
+  if (c.del) parts.push(`delete ${c.del}`);
+  btn.disabled = !parts.length;
+  btn.textContent = parts.length ? '✓ ' + parts.join(' + ') + ' (Google Sheet)' : 'Nothing selected';
+  btn.style.opacity = parts.length ? '1' : '.5';
+}
+function toggleSyncItem(sec, idx, checked){
+  const [grp, kind] = sec.split('.');
+  addrSyncPlan[grp][kind][idx].include = checked;
+  refreshSyncButton();
+}
+function toggleSyncSection(sec, checked){
+  const [grp, kind] = sec.split('.');
+  addrSyncPlan[grp][kind].forEach(x => { x.include = checked; });
+  renderAddrSync();
+}
+
 function renderAddrSync(){
   const P = addrSyncPlan, body = document.getElementById('addrSyncBody');
   const e = escapeHtmlSafe;
-  const total = P.locs.add.length + P.locs.change.length + P.lanes.add.length + P.lanes.change.length;
-  const sect = (title, items, fmt, open) => items.length ? `<details ${open ? 'open' : ''} style="margin-bottom:8px;"><summary style="cursor:pointer; font-weight:600;">${title} (${items.length})</summary><div class="tonnage-hint" style="margin-top:6px;">${items.map(fmt).join('<br>')}</div></details>` : '';
-  const removeCount = P.locs.remove.length + P.lanes.remove.length;
+  ['locs', 'lanes'].forEach(g => {
+    P[g].add.forEach(x => { if (x.include === undefined) x.include = true; });
+    P[g].change.forEach(x => { if (x.include === undefined) x.include = true; });
+    P[g].remove.forEach(x => { if (x.include === undefined) x.include = false; });
+  });
+  // One tickable line per item, so any single change can be left out.
+  const sect = (title, sec, items, fmt) => {
+    if (!items.length) return '';
+    const [grp, kind] = sec.split('.');
+    const allOn = items.every(x => x.include);
+    return `<div style="margin-bottom:12px;">
+      <div style="display:flex; align-items:center; gap:8px; margin-bottom:6px;">
+        <strong style="flex:1;">${title} (${items.length})</strong>
+        <button type="button" class="off-toggle" style="background:none;border:none;color:var(--amber);cursor:pointer;font-size:12px;" onclick="toggleSyncSection('${sec}', ${!allOn})">${allOn ? 'Untick all' : 'Tick all'}</button>
+      </div>
+      ${items.map((x, i) => `<label style="display:flex; gap:10px; align-items:flex-start; padding:8px; margin-bottom:4px; background:var(--panel2); border:1px solid var(--border2); border-radius:8px; cursor:pointer; ${x.include ? '' : 'opacity:.55;'}">
+        <input type="checkbox" ${x.include ? 'checked' : ''} style="margin-top:3px; width:18px; height:18px; flex:none;" onchange="toggleSyncItem('${sec}', ${i}, this.checked); this.parentNode.style.opacity = this.checked ? 1 : .55;">
+        <span class="tonnage-hint" style="margin:0;">${fmt(x)}</span></label>`).join('')}
+    </div>`;
+  };
+  const skipped = (list) => list.length ? `<div style="margin-bottom:12px;"><strong>⚠️ Skipped (${list.length})</strong><div class="tonnage-hint">${list.map(e).join('<br>')}</div></div>` : '';
   body.innerHTML = `
-    <div class="tonnage-hint" style="margin-bottom:10px;">Nothing is saved until you tap the button at the bottom. Built-in Amrize rows are never changed.</div>
+    <div class="tonnage-hint" style="margin-bottom:10px;">Untick anything you don't want. Nothing is saved until you tap the button at the bottom. Built-in Amrize rows are never changed.</div>
     <h3 style="margin:8px 0;">Locations</h3>
-    ${sect('➕ New', P.locs.add, x => `<strong>${e(x.name)}</strong> — ${e(x.address)} (${e(x.company)}, ${x.type}${x.rate !== null ? ', $' + x.rate + '/ton' : ''}${x.hours ? ', ' + e(x.hours) : ''})`, true)}
-    ${sect('✏️ Changed', P.locs.change, x => `<strong>${e(x.name)}</strong><br>&nbsp;&nbsp;${x.diffs.map(e).join('<br>&nbsp;&nbsp;')}`, true)}
-    ${sect('⚠️ Skipped', P.locs.skipped, e, true)}
+    ${sect('➕ New', 'locs.add', P.locs.add, x => `<strong>${e(x.name)}</strong> — ${e(x.address)} (${e(x.company)}, ${x.type}${x.rate !== null ? ', $' + x.rate + '/ton' : ''}${x.hours ? ', ' + e(x.hours) : ''})`)}
+    ${sect('✏️ Changed', 'locs.change', P.locs.change, x => `<strong>${e(x.name)}</strong><br>&nbsp;&nbsp;${x.diffs.map(e).join('<br>&nbsp;&nbsp;')}`)}
+    ${skipped(P.locs.skipped)}
     <div class="tonnage-hint">${P.locs.same} already up to date.</div>
     <h3 style="margin:14px 0 8px;">Lane rates</h3>
-    ${sect('➕ New', P.lanes.add, x => `${e(x.company)}: ${e(x.origin)} → ${e(x.dest)} at <strong>$${x.rate}/ton</strong>`, true)}
-    ${sect('✏️ Changed', P.lanes.change, x => `${e(x.company)}: ${e(x.origin)} → ${e(x.dest)}<br>&nbsp;&nbsp;${x.diffs.map(e).join('')}`, true)}
-    ${sect('⚠️ Skipped', P.lanes.skipped, e, true)}
+    ${sect('➕ New', 'lanes.add', P.lanes.add, x => `${e(x.company)}: ${e(x.origin)} → ${e(x.dest)} at <strong>$${x.rate}/ton</strong>`)}
+    ${sect('✏️ Changed', 'lanes.change', P.lanes.change, x => `${e(x.company)}: ${e(x.origin)} → ${e(x.dest)}<br>&nbsp;&nbsp;${x.diffs.map(e).join('')}`)}
+    ${skipped(P.lanes.skipped)}
     <div class="tonnage-hint">${P.lanes.same} already up to date.</div>
-    ${removeCount ? `<div style="margin:14px 0; padding:10px; border:1px solid rgba(239,68,68,.5); border-radius:8px;">
-      <label style="display:flex; gap:8px; align-items:flex-start; cursor:pointer;">
-        <input type="checkbox" id="addrSyncDelete" style="margin-top:3px;">
-        <span><strong>Also delete ${removeCount} saved entr${removeCount === 1 ? 'y' : 'ies'} that aren't in this file</strong> (leave unchecked to keep them)</span>
-      </label>
-      <details style="margin-top:6px;"><summary class="tonnage-hint" style="cursor:pointer;">Show which</summary><div class="tonnage-hint">
-        ${P.locs.remove.map(x => '📍 ' + e(x.name)).join('<br>')}${P.locs.remove.length && P.lanes.remove.length ? '<br>' : ''}${P.lanes.remove.map(x => '🛣️ ' + e(x.company) + ': ' + e(x.origin) + ' → ' + e(x.dest)).join('<br>')}
-      </div></details></div>` : ''}
-    <button class="btn-secondary" id="addrSyncApplyBtn" onclick="applyAddrSync()">${total ? `✓ Save ${total} change${total === 1 ? '' : 's'} to the Sheet` : '✓ Everything already matches — Close'}</button>
+    ${(P.locs.remove.length + P.lanes.remove.length) ? `<h3 style="margin:14px 0 4px; color:#fca5a5;">Saved but not in your file</h3>
+      <div class="tonnage-hint" style="margin-top:0;">These stay saved unless you tick them to delete.</div>
+      ${sect('📍 Locations', 'locs.remove', P.locs.remove, x => `<strong>${e(x.name)}</strong> — ${e(x.address)}`)}
+      ${sect('🛣️ Lane rates', 'lanes.remove', P.lanes.remove, x => `${e(x.company)}: ${e(x.origin)} → ${e(x.dest)} ($${x.rate}/ton)`)}` : ''}
+    <button class="btn-secondary" id="addrSyncApplyBtn" onclick="applyAddrSync()"></button>
     <div id="addrSyncStatus" class="tonnage-hint"></div>`;
-  if (!total && !removeCount) document.getElementById('addrSyncApplyBtn').onclick = () => closeModal('addrSyncModal');
+  refreshSyncButton();
+  const c = syncCounts();
+  const total = P.locs.add.length + P.locs.change.length + P.lanes.add.length + P.lanes.change.length + P.locs.remove.length + P.lanes.remove.length;
+  if (!total) { const b = document.getElementById('addrSyncApplyBtn'); b.disabled = false; b.style.opacity = 1; b.textContent = '✓ Everything already matches — Close'; b.onclick = () => closeModal('addrSyncModal'); }
 }
 
 async function applyAddrSync(){
   const P = addrSyncPlan; if (!P) return;
-  const delBox = document.getElementById('addrSyncDelete');
-  const doDelete = !!(delBox && delBox.checked);
-  if (doDelete && !confirm(`Permanently delete ${P.locs.remove.length + P.lanes.remove.length} saved entries that aren't in your file?`)) return;
+  const inc = a => a.filter(x => x.include);
+  const delCount = inc(P.locs.remove).length + inc(P.lanes.remove).length;
+  if (delCount && !confirm(`Permanently delete ${delCount} saved entr${delCount === 1 ? 'y' : 'ies'}? This can't be undone.`)) return;
   const btn = document.getElementById('addrSyncApplyBtn'), st = document.getElementById('addrSyncStatus');
   btn.disabled = true;
   const jobs = [];
-  P.locs.add.concat(P.locs.change).forEach(x => jobs.push({ label: x.name, run: () => fetchBridge('saveCustomAddress', { stationName: x.name, address: x.address, customer: x.company, locationType: x.type, ratePerTon: x.rate === null ? '' : x.rate, hours: x.hours }) }));
-  P.lanes.add.concat(P.lanes.change).forEach(x => jobs.push({ label: `${x.origin} → ${x.dest}`, run: () => fetchBridge('saveCustomRate', { company: x.company, originName: x.origin, destinationName: x.dest, ratePerTon: x.rate }) }));
-  if (doDelete) {
-    P.locs.remove.forEach(x => jobs.push({ label: 'delete ' + x.name, run: () => fetchBridge('deleteCustomAddress', { stationName: x.name }) }));
-    P.lanes.remove.forEach(x => jobs.push({ label: `delete ${x.origin} → ${x.dest}`, run: () => fetchBridge('deleteCustomRate', { company: x.company, originName: x.origin, destinationName: x.dest }) }));
+  inc(P.locs.add).concat(inc(P.locs.change)).forEach(x => jobs.push({ label: x.name, run: () => fetchBridge('saveCustomAddress', { stationName: x.name, address: x.address, customer: x.company, locationType: x.type, ratePerTon: x.rate === null ? '' : x.rate, hours: x.hours }) }));
+  inc(P.lanes.add).concat(inc(P.lanes.change)).forEach(x => jobs.push({ label: `${x.origin} → ${x.dest}`, run: () => fetchBridge('saveCustomRate', { company: x.company, originName: x.origin, destinationName: x.dest, ratePerTon: x.rate }) }));
+  if (delCount) {
+    inc(P.locs.remove).forEach(x => jobs.push({ label: 'delete ' + x.name, run: () => fetchBridge('deleteCustomAddress', { stationName: x.name }) }));
+    inc(P.lanes.remove).forEach(x => jobs.push({ label: `delete ${x.origin} → ${x.dest}`, run: () => fetchBridge('deleteCustomRate', { company: x.company, originName: x.origin, destinationName: x.dest }) }));
   }
   let done = 0; const failed = [];
   for (const j of jobs) {

@@ -278,7 +278,9 @@
     align-items:flex-start; justify-content:center; padding:16px; overflow-y:auto;
   }
   .modal-overlay.show{display:flex;}
-  #addrSyncModal, #newRouteModal{ z-index:200; }
+  #addrSyncModal, #newRouteModal, #dispatchReportModal{ z-index:200; }
+  .report-stat{ font-size:20px; font-weight:700; color:var(--amber); display:flex; flex-direction:column; min-width:70px; }
+  .report-stat-label{ font-size:11px; font-weight:500; color:var(--text-dim); text-transform:uppercase; letter-spacing:.04em; }
   .route-addr-info{ display:none; margin:0 0 12px; padding:8px 10px; border-radius:8px; background:rgba(74,222,128,.08);
     border:1px solid rgba(74,222,128,.35); color:#86efac; font-size:13px; line-height:1.4; word-break:break-word; }
   .route-addr-co{ color:var(--text-dim); font-size:11px; } /* must sit ABOVE the Address book window it was opened from */
@@ -424,6 +426,9 @@
         <button class="btn-secondary" style="flex:1; margin:0; color:var(--amber);" onclick="pushDayToExpander()">📤 Push a whole day to Expander</button>
         <button class="btn-secondary" style="flex:1; margin:0;" onclick="openTimeOff()">🗓️ Days off</button>
       </div>
+      <div class="strategy-row" style="margin-bottom:14px;">
+        <button class="btn-secondary" style="flex:1; margin:0;" onclick="openDispatchReport()">📋 Dispatch report — what each driver was given</button>
+      </div>
 
       <div id="planDashboardBody"><div class="plan-loading">Loading...</div></div>
 
@@ -546,6 +551,40 @@
       <button class="btn-secondary" id="rtSaveBtn" onclick="saveNewRoute()">✓ Save route and use it</button>
       <div id="rtStatus" class="tonnage-hint"></div>
       <button type="button" class="off-toggle" style="background:none;border:none;cursor:pointer;padding:0;color:var(--amber);margin-top:6px;" onclick="routeUsePlainText()">Just type a site name instead</button>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="dispatchReportModal">
+    <div class="modal-box" style="max-width:1200px;">
+      <div class="modal-head">
+        <h2>Dispatch report</h2>
+        <button class="modal-close" onclick="closeModal('dispatchReportModal')">Close</button>
+      </div>
+      <div class="tonnage-hint" style="margin-bottom:10px;">Everything dispatched to your drivers, from the Planning data — any dates, past or present.</div>
+      <div class="strategy-row" style="margin-bottom:8px;">
+        <div style="flex:1;"><div class="tonnage-hint">From</div><input type="date" class="search-input" id="rpStart" style="margin-bottom:0;" onchange="loadDispatchReport()"></div>
+        <div style="flex:1;"><div class="tonnage-hint">To</div><input type="date" class="search-input" id="rpEnd" style="margin-bottom:0;" onchange="loadDispatchReport()"></div>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px;">
+        <button class="strategy-btn" onclick="setReportRange('today')">Today</button>
+        <button class="strategy-btn" onclick="setReportRange('week')">This week</button>
+        <button class="strategy-btn" onclick="setReportRange('lastweek')">Last week</button>
+        <button class="strategy-btn" onclick="setReportRange('month')">This month</button>
+        <button class="strategy-btn" onclick="setReportRange('lastmonth')">Last month</button>
+        <button class="strategy-btn" onclick="setReportRange('30')">Last 30 days</button>
+      </div>
+      <div class="strategy-row" style="margin-bottom:10px;">
+        <select class="plan-add-driver-select" id="rpDriver" style="flex:1;" onchange="renderDispatchReport()"></select>
+        <select class="plan-add-driver-select" id="rpWorkFor" style="flex:1;" onchange="renderDispatchReport()"></select>
+        <select class="plan-add-driver-select" id="rpView" style="flex:1;" onchange="renderDispatchReport()">
+          <option value="driver">Group by driver</option><option value="date">Group by date</option>
+        </select>
+      </div>
+      <div class="strategy-row" style="margin-bottom:12px;">
+        <button class="btn-secondary" style="flex:1; margin:0;" onclick="exportDispatchReportExcel()">📊 Download Excel</button>
+        <button class="btn-secondary" style="flex:1; margin:0;" onclick="exportDispatchReportPDF()">🖨️ Download PDF</button>
+      </div>
+      <div id="dispatchReportBody"><div class="plan-loading">Loading...</div></div>
     </div>
   </div>
 
@@ -5989,6 +6028,171 @@ function exportPlanExcel(){
   wfSheet.push({ 'Drives for': 'GRAND TOTAL', 'Drivers': '', 'Loads': wfx.loads, 'Assigned $': Math.round(wfx.dollars * 100) / 100 });
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(wfSheet), 'By Group');
   XLSX.writeFile(wb, `EA_Dispatch_Plan_${startDate}_to_${endDate}.xlsx`);
+}
+
+// ---------- Dispatch report: what every driver was given, for any dates ----------
+let reportRowsAll = [];
+let reportLoadSeq = 0;
+
+function openDispatchReport(){
+  const a = document.getElementById('rpStart'), b = document.getElementById('rpEnd');
+  if (!a.value || !b.value) setReportRange('week', true);
+  document.getElementById('dispatchReportModal').classList.add('show');
+  loadDispatchReport();
+}
+function setReportRange(kind, noLoad){
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  let from = new Date(today), to = new Date(today);
+  if (kind === 'week') { from = getMonday(today); to = new Date(from); to.setDate(to.getDate() + 6); }
+  else if (kind === 'lastweek') { from = getMonday(today); from.setDate(from.getDate() - 7); to = new Date(from); to.setDate(to.getDate() + 6); }
+  else if (kind === 'month') { from = new Date(today.getFullYear(), today.getMonth(), 1); to = new Date(today.getFullYear(), today.getMonth() + 1, 0); }
+  else if (kind === 'lastmonth') { from = new Date(today.getFullYear(), today.getMonth() - 1, 1); to = new Date(today.getFullYear(), today.getMonth(), 0); }
+  else if (kind === '30') { from = new Date(today); from.setDate(from.getDate() - 29); }
+  document.getElementById('rpStart').value = localDateKey(from);
+  document.getElementById('rpEnd').value = localDateKey(to);
+  if (!noLoad) loadDispatchReport();
+}
+
+function buildReportRow(p){
+  const loads = Number(p.loads_to_give) || 0;
+  const ratePerLoad = Number(p.rate_per_load) || 0;
+  const addr = resolveSiteAddressesForGroup({ company: p.company, site: p.site });
+  return {
+    date: p.date, driver: p.driver, company: p.company || '', site: p.site || '',
+    pickup: addr.pickupStation || '', pickupAddress: addr.pickupAddress || '',
+    delivery: addr.deliveryStation || '', deliveryAddress: addr.deliveryAddress || '',
+    product: p.product || '', time: p.site_time || '', loads,
+    ratePerTon: Number(p.rate_per_ton) || 0, ratePerLoad, dollars: loads * ratePerLoad,
+    drivesFor: workForOf(p.driver, p.date) || ''
+  };
+}
+function reportLocationText(r){
+  if (r.pickup && r.delivery) return `${r.pickup} → ${r.delivery}`;
+  return r.delivery || r.pickup || r.site || '—';
+}
+
+async function loadDispatchReport(){
+  const start = document.getElementById('rpStart').value, end = document.getElementById('rpEnd').value;
+  const body = document.getElementById('dispatchReportBody');
+  if (!start || !end) return;
+  if (start > end) { body.innerHTML = '<div class="empty-hint">The "From" date is after the "To" date — swap them.</div>'; return; }
+  const seq = ++reportLoadSeq;
+  if (!body.querySelector('.plan-table')) body.innerHTML = '<div class="plan-loading">Loading...</div>';
+  try {
+    const [data] = await Promise.all([fetchBridge('getPlannedLoads', { startDate: start, endDate: end }), loadWorkFor(), loadCustomAddresses(), loadCustomRates()]);
+    if (seq !== reportLoadSeq) return;
+    reportRowsAll = (data.plans || []).filter(p => (Number(p.loads_to_give) || 0) > 0).map(buildReportRow);
+    // filter menus
+    const drvSel = document.getElementById('rpDriver'), wfSel = document.getElementById('rpWorkFor');
+    const keepD = drvSel.value, keepW = wfSel.value;
+    const names = Array.from(new Set(reportRowsAll.map(r => r.driver))).sort((a, b) => a.localeCompare(b));
+    drvSel.innerHTML = '<option value="">All drivers</option>' + names.map(n => `<option value="${escapeHtmlSafe(n)}">${escapeHtmlSafe(n)}</option>`).join('');
+    wfSel.innerHTML = '<option value="">Drives for: everyone</option>' + workForOptions.map(o => `<option value="${escapeHtmlSafe(o)}">${escapeHtmlSafe(o)}</option>`).join('') + '<option value="__none__">Drives for: not set</option>';
+    drvSel.value = names.includes(keepD) ? keepD : ''; wfSel.value = Array.from(wfSel.options).some(o => o.value === keepW) ? keepW : '';
+    renderDispatchReport();
+  } catch (err) {
+    if (seq === reportLoadSeq) body.innerHTML = `<div class="empty-hint">Could not load the report — ${escapeHtmlSafe(err.message)}. Check your connection and change a date to try again.</div>`;
+  }
+}
+
+function reportFiltered(){
+  const d = document.getElementById('rpDriver').value, w = document.getElementById('rpWorkFor').value;
+  return reportRowsAll.filter(r => (!d || r.driver === d) && (!w || (w === '__none__' ? !r.drivesFor : r.drivesFor === w)));
+}
+// Groups rows into [{ title, rows, loads, dollars }] for the chosen view.
+function reportGroups(rows, view){
+  const map = new Map();
+  rows.forEach(r => { const k = view === 'date' ? r.date : r.driver; if (!map.has(k)) map.set(k, []); map.get(k).push(r); });
+  const keys = Array.from(map.keys()).sort((a, b) => a.localeCompare(b));
+  return keys.map(k => {
+    const rs = map.get(k).slice().sort((a, b) => view === 'date' ? a.driver.localeCompare(b.driver) || a.site.localeCompare(b.site) : a.date.localeCompare(b.date) || a.site.localeCompare(b.site));
+    return { title: k, rows: rs, loads: rs.reduce((s, r) => s + r.loads, 0), dollars: rs.reduce((s, r) => s + r.dollars, 0) };
+  });
+}
+
+function reportTableHtml(rows, view, forPrint){
+  const e = escapeHtmlSafe;
+  const groups = reportGroups(rows, view);
+  const head = `<tr><th>${view === 'date' ? 'Driver' : 'Date'}</th><th>Location</th><th>Company</th><th>Product</th><th>Time</th><th>Drives for</th><th>Loads</th><th>$/ton</th><th>Amount</th></tr>`;
+  const rowHtml = r => `<tr>
+      <td>${e(view === 'date' ? r.driver : r.date)}</td>
+      <td style="text-align:left;"><strong>${e(reportLocationText(r))}</strong>${(r.pickupAddress || r.deliveryAddress) ? `<div style="font-size:${forPrint ? 9 : 11}px; color:${forPrint ? '#555' : 'var(--text-dim)'}; font-weight:normal;">${r.pickupAddress ? 'Pickup: ' + e(r.pickupAddress) : ''}${r.pickupAddress && r.deliveryAddress ? '<br>' : ''}${r.deliveryAddress ? (r.pickup ? 'Delivery: ' : 'Address: ') + e(r.deliveryAddress) : ''}</div>` : ''}</td>
+      <td>${e(r.company)}</td><td>${e(r.product)}</td><td>${e(r.time)}</td><td>${e(r.drivesFor)}</td>
+      <td>${r.loads}</td><td>${r.ratePerTon ? fmtMoney(r.ratePerTon) : ''}</td><td>${fmtMoney(r.dollars)}</td></tr>`;
+  return groups.map(g => `
+    <div style="margin-bottom:${forPrint ? 18 : 14}px; ${forPrint ? 'page-break-inside:avoid;' : ''}">
+      <div style="display:flex; justify-content:space-between; align-items:baseline; padding:6px 2px;">
+        <strong style="font-size:${forPrint ? 14 : 15}px;">${e(g.title)}</strong>
+        <span style="${forPrint ? 'color:#333;' : 'color:var(--amber);'} font-size:12px;">${g.loads} load${g.loads === 1 ? '' : 's'} · ${fmtMoney(g.dollars)}</span>
+      </div>
+      <div class="${forPrint ? '' : 'plan-table-wrap'}"><table class="${forPrint ? '' : 'plan-table'}">${head}${g.rows.map(rowHtml).join('')}</table></div>
+    </div>`).join('');
+}
+
+function renderDispatchReport(){
+  const body = document.getElementById('dispatchReportBody');
+  const rows = reportFiltered();
+  const view = document.getElementById('rpView').value;
+  if (!rows.length) {
+    body.innerHTML = '<div class="empty-hint">No dispatched loads for those dates and filters.</div>';
+    return;
+  }
+  const loads = rows.reduce((s, r) => s + r.loads, 0), dollars = rows.reduce((s, r) => s + r.dollars, 0);
+  const drivers = new Set(rows.map(r => r.driver)).size, days = new Set(rows.map(r => r.date)).size, sites = new Set(rows.map(r => r.site)).size;
+  body.innerHTML = `
+    <div class="report-summary" style="display:flex; flex-wrap:wrap; gap:14px; padding:10px 0 14px; border-bottom:1px solid var(--border);">
+      <div class="report-stat"><span class="report-stat-label">Loads</span>${loads}</div>
+      <div class="report-stat"><span class="report-stat-label">Assigned $</span>${fmtMoney(dollars)}</div>
+      <div class="report-stat"><span class="report-stat-label">Drivers</span>${drivers}</div>
+      <div class="report-stat"><span class="report-stat-label">Days</span>${days}</div>
+      <div class="report-stat"><span class="report-stat-label">Sites</span>${sites}</div>
+    </div>
+    <div style="margin-top:12px;">${reportTableHtml(rows, view, false)}</div>`;
+}
+
+function exportDispatchReportExcel(){
+  if (typeof XLSX === 'undefined') { showToast('Excel export isn\'t available right now — check your connection and try again.', 'err'); return; }
+  const rows = reportFiltered();
+  if (!rows.length) { showToast('Nothing to export for those dates and filters.', 'err'); return; }
+  const start = document.getElementById('rpStart').value, end = document.getElementById('rpEnd').value;
+  const flat = rows.slice().sort((a, b) => a.date.localeCompare(b.date) || a.driver.localeCompare(b.driver)).map(r => ({
+    'Date': r.date, 'Driver': r.driver, 'Drives for': r.drivesFor, 'Company': r.company,
+    'Pickup': r.pickup, 'Pickup address': r.pickupAddress, 'Delivery': r.delivery || (r.pickup ? '' : r.site), 'Delivery address': r.deliveryAddress,
+    'Product': r.product, 'Time': r.time, 'Loads': r.loads, '$/ton': r.ratePerTon, '$/load': r.ratePerLoad, 'Assigned $': r.dollars
+  }));
+  flat.push({ 'Date': 'TOTAL', 'Loads': rows.reduce((s, r) => s + r.loads, 0), 'Assigned $': rows.reduce((s, r) => s + r.dollars, 0) });
+  const byDriver = reportGroups(rows, 'driver').map(g => ({ 'Driver': g.title, 'Days worked': new Set(g.rows.map(r => r.date)).size, 'Loads': g.loads, 'Assigned $': g.dollars }));
+  byDriver.push({ 'Driver': 'TOTAL', 'Days worked': '', 'Loads': rows.reduce((s, r) => s + r.loads, 0), 'Assigned $': rows.reduce((s, r) => s + r.dollars, 0) });
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(flat), 'Dispatch Report');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(byDriver), 'By Driver');
+  XLSX.writeFile(wb, `EA_Dispatch_Report_${start}_to_${end}.xlsx`);
+}
+
+function exportDispatchReportPDF(){
+  const rows = reportFiltered();
+  if (!rows.length) { showToast('Nothing to print for those dates and filters.', 'err'); return; }
+  const start = document.getElementById('rpStart').value, end = document.getElementById('rpEnd').value;
+  const view = document.getElementById('rpView').value;
+  const loads = rows.reduce((s, r) => s + r.loads, 0), dollars = rows.reduce((s, r) => s + r.dollars, 0);
+  const d = document.getElementById('rpDriver').value;
+  const w = window.open('', '_blank');
+  if (!w) { showToast('Could not open the print preview — check that popups are allowed for this site.', 'err'); return; }
+  w.document.write(`<html><head><title>EA Dispatch Report — ${start} to ${end}</title>
+    <style>
+      body{ font-family: Arial, Helvetica, sans-serif; padding:24px; color:#111; }
+      h1{ font-size:18px; margin-bottom:2px; } h2{ font-size:13px; color:#555; font-weight:normal; margin-top:0; }
+      table{ width:100%; border-collapse:collapse; margin-top:4px; font-size:10.5px; }
+      th, td{ border:1px solid #ccc; padding:5px 7px; text-align:center; vertical-align:top; }
+      th{ background:#f0f0f0; }
+    </style></head><body>
+    <h1>Earth Angels Express — Dispatch Report</h1>
+    <h2>${start} to ${end}${d ? ' · ' + escapeHtmlSafe(d) : ''} · ${loads} loads · ${fmtMoney(dollars)} · generated ${new Date().toLocaleString()}</h2>
+    ${reportTableHtml(rows, view, true)}
+    <h2 style="margin-top:14px;"><strong>Grand total: ${loads} loads · ${fmtMoney(dollars)}</strong></h2>
+    </body></html>`);
+  w.document.close(); w.focus();
+  setTimeout(() => w.print(), 300);
 }
 
 function exportPlanPDF(){

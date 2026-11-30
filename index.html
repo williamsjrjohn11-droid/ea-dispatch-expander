@@ -833,25 +833,30 @@ function workForSelectHtml(driver, date){
 async function handleWorkForChange(driver, date, selectEl){
   let value = selectEl.value;
   const redraw = () => renderPlanDashboard(document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value);
+  if (value === '__edit__') { openWorkForEditor(); redraw(); return; }
+  const mapKey = driver + '|' + date;
+  const previous = workForMap[mapKey];
   try {
-    if (value === '__edit__') { openWorkForEditor(); redraw(); return; }
     if (value === '__add__') {
       const name = (window.prompt('New choice for the "Drives for" list (e.g. a company name):') || '').trim();
       if (!name) { redraw(); return; }
       const existing = workForOptions.find(o => o.toLowerCase() === name.toLowerCase());
       if (existing) { value = existing; }
       else {
-        await fetchBridge('addWorkForOption', { name });
-        workForOptions.push(name);
+        workForOptions.push(name);               // show it right away
         value = name;
+        fetchBridge('addWorkForOption', { name }).catch(() => {});
       }
     }
+    // Show the choice immediately, save behind it.
+    if (value) workForMap[mapKey] = value; else delete workForMap[mapKey];
+    redraw();
     await fetchBridge('saveWorkFor', { driver, date, worksFor: value });
-    if (value) workForMap[driver + '|' + date] = value; else delete workForMap[driver + '|' + date];
   } catch (e) {
-    alert('Could not save — check your connection and try again.');
+    if (previous) workForMap[mapKey] = previous; else delete workForMap[mapKey];
+    showToast('Could not save "Drives for" — check your connection. Your change was undone.', 'err');
+    redraw();
   }
-  redraw();
 }
 
 function openWorkForEditor(){
@@ -4480,6 +4485,8 @@ async function loadDispatchPlanData(){
   const bodyEl = document.getElementById('planDashboardBody');
   const projEl = document.getElementById('planProjectionBody');
   const mySeq = ++planLoadSeq;
+  // Let any in-flight background saves finish first, so reloading can't drop an edit that is still on its way.
+  if (!arguments[0]) { try { await Promise.all(Object.values(planSaveChains)); } catch (e) {} }
   // Only show the "Loading..." placeholder the first time. After that the grid
   // stays on screen and quietly refreshes in place (no blank flash, no jump).
   if (!bodyEl.querySelector('.plan-table')) bodyEl.innerHTML = '<div class="plan-loading">Loading...</div>';
@@ -4709,30 +4716,80 @@ async function handleSiteSelectChange(groupKey, selectEl){
   }
 }
 
-function pushGroupFields(group){
-  return withGroupLock(group.key, () => pushGroupFieldsInner(group));
-}
-async function pushGroupFieldsInner(group){
-  // Re-read the column: an earlier queued save may have added drivers since.
-  group = findGroup(group.key) || group;
-  const driverEntries = Object.entries(group.drivers);
-  if (driverEntries.length === 0) {
-    // Nothing saved yet for this row — just keep it in the draft until a
-    // driver is added, at which point the current field values get sent.
-    if (!planDraftGroups.find(g => g.key === group.key)) planDraftGroups.push(group);
-    else renderPlanDashboard(document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value);
-    return;
-  }
+// ---- Instant edits: update the screen first, save in the background ----
+// Every edit used to wait for the save AND then reload the whole plan, the
+// completion numbers and the Drives-for list from Google (3 slow round trips)
+// before the screen changed. Now the screen changes immediately and the save
+// runs behind it, in order. If a save fails the plan is reloaded from the Sheet
+// so the screen never keeps showing something that didn't save.
+const GROUP_FIELDS = ['date','site','company','rate_per_ton','tons_per_load','rate_per_load','weeks_fsc','target_quantity','product'];
+let planTmpSeq = 0;
+function planRange(){ return [document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value]; }
+function redrawPlan(){ const [a, b] = planRange(); renderPlanDashboard(a, b); }
 
-  await Promise.all(driverEntries.map(([driverName, d]) => {
-    const payload = { date: group.date, site: group.site, company: group.company,
-      rate_per_ton: group.rate_per_ton, tons_per_load: group.tons_per_load,
-      rate_per_load: group.rate_per_load, weeks_fsc: group.weeks_fsc, group_id: group.group_id || undefined,
-      target_quantity: group.target_quantity !== null && group.target_quantity !== undefined ? group.target_quantity : undefined,
-      product: group.product || '', site_time: group.time || '' };
-    return fetchBridge('updatePlannedLoad', { planId: d.plan_id, payload: JSON.stringify(payload) });
-  }));
-  await loadDispatchPlanData();
+function applyGroupToRow(row, group){
+  GROUP_FIELDS.forEach(f => { row[f] = group[f]; });
+  row.site_time = group.time || '';
+}
+function payloadFromRow(row){
+  return { date: row.date, driver: row.driver, site: row.site, company: row.company,
+    rate_per_ton: row.rate_per_ton, tons_per_load: row.tons_per_load, rate_per_load: row.rate_per_load,
+    weeks_fsc: row.weeks_fsc, loads_to_give: row.loads_to_give, group_id: row.group_id || undefined,
+    target_quantity: (row.target_quantity !== null && row.target_quantity !== undefined && row.target_quantity !== '') ? row.target_quantity : undefined,
+    product: row.product || '', site_time: row.site_time || '' };
+}
+// Writes ONE driver row to the Sheet, using the row's latest values at the time it runs.
+async function persistPlanRow(row){
+  if (row._gone) return;
+  const payload = payloadFromRow(row);
+  if (row._temp) {
+    const r = await fetchBridge('savePlannedLoad', { payload: JSON.stringify(payload) });
+    if (!r || r.success === false) throw new Error((r && r.error) || 'no confirmation from the server');
+    row.plan_id = r.plan_id; if (r.group_id) row.group_id = r.group_id; delete row._temp;
+  } else {
+    await fetchBridge('updatePlannedLoad', { planId: row.plan_id, payload: JSON.stringify(payload) });
+  }
+}
+// Runs a save job behind the screen, one at a time per column. On failure: tell the user, reload from the Sheet.
+let planSavesPending = 0;
+function updateSavingBadge(){
+  let el = document.getElementById('savingBadge');
+  if (!el) {
+    el = document.createElement('div'); el.id = 'savingBadge';
+    el.style.cssText = 'position:fixed; right:14px; bottom:14px; z-index:250; padding:8px 12px; border-radius:20px; font-size:12px; font-weight:600; background:#3a2a05; color:#fbbf24; border:1px solid #92400e; display:none;';
+    document.body.appendChild(el);
+  }
+  el.textContent = '⏳ Saving…';
+  el.style.display = planSavesPending > 0 ? 'block' : 'none';
+}
+window.addEventListener('beforeunload', e => { if (planSavesPending > 0) { e.preventDefault(); e.returnValue = ''; } });
+function queuePlanSave(lockKey, job){
+  planSavesPending++; updateSavingBadge();
+  return withGroupLock(lockKey, async () => {
+    try { await job(); }
+    catch (err) {
+      console.error('plan save failed', err);
+      showToast('Could not save that change (' + err.message + '). Reloading what is saved…', 'err');
+      try { await loadDispatchPlanData(true); } catch (e) {}
+    }
+  }).finally(() => { planSavesPending--; updateSavingBadge(); });
+}
+function planRowFor(gid, driverName){ return planCache.find(p => p.group_id === gid && p.driver === driverName && !p._gone); }
+
+function pushGroupFields(group){
+  const gid = group.group_id || group.key;
+  const rows = planCache.filter(p => p.group_id === gid);
+  if (rows.length === 0) {
+    // Nothing saved yet for this column — keep it as a draft until a driver is added.
+    if (!planDraftGroups.find(g => g.key === group.key)) planDraftGroups.push(group);
+    redrawPlan();
+    return Promise.resolve();
+  }
+  rows.forEach(r => applyGroupToRow(r, group));
+  redrawPlan();
+  return queuePlanSave(gid, async () => {
+    for (const r of planCache.filter(p => p.group_id === gid)) await persistPlanRow(r);
+  });
 }
 
 // Handles the Company <select> in a row: a normal pick, or "+ Add new
@@ -4755,67 +4812,36 @@ async function handleCompanySelectChange(groupKey, selectEl){
 // Called when picking a driver from a row's "+ driver" select — adds them to
 // that row with 0 loads, ready to type into immediately.
 function addDriverToGroup(groupKey, driverName){
-  return withGroupLock(groupKey, () => addDriverToGroupInner(groupKey, driverName));
-}
-async function addDriverToGroupInner(groupKey, driverName){
   if (!driverName) return;
   const group = findGroup(groupKey);
   if (!group) {
     alert('Could not find this row anymore — it may have just been edited or reloaded. Please try again; if it keeps happening, let John know.');
-    renderPlanDashboard(document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value);
+    redrawPlan();
     return;
   }
   if (group.drivers[driverName]) return; // already there
-
   if (!group.date || !group.rate_per_ton) {
     alert('Fill in the date, site, and rate per ton for this row before adding a driver.');
-    const startDate = document.getElementById('planFilterStart').value;
-    const endDate = document.getElementById('planFilterEnd').value;
-    renderPlanDashboard(startDate, endDate);
+    redrawPlan();
     return;
   }
   if (!group.rate_per_load) group.rate_per_load = (Number(group.tons_per_load) || 0) * (Number(group.rate_per_ton) || 0);
-
-  const payload = { date: group.date, driver: driverName, site: group.site, company: group.company,
-    rate_per_ton: group.rate_per_ton, tons_per_load: group.tons_per_load,
-    rate_per_load: group.rate_per_load, weeks_fsc: group.weeks_fsc,
-    loads_to_give: 0, group_id: group.group_id || undefined,
-    target_quantity: group.target_quantity !== null && group.target_quantity !== undefined ? group.target_quantity : undefined,
-    product: group.product || '', site_time: group.time || '' };
-  try {
-    const result = await fetchBridge('savePlannedLoad', { payload: JSON.stringify(payload) });
-    if (!result || result.success === false) {
-      alert('The save didn\'t go through — ' + (result && result.error ? result.error : 'no confirmation came back from the server') + '. Try again.');
-      console.error('addDriverToGroup: unexpected savePlannedLoad result', result);
-      return;
-    }
-    // First driver on a brand-new row: the backend just minted a group_id —
-    // store it on the (still-referenced) draft object so every driver added
-    // after this one, and any field edit, reuses the same id instead of
-    // drifting apart.
-    if (!group.group_id && result.group_id) group.group_id = result.group_id;
-    await loadDispatchPlanData();
-
-    // The save can report success but the row still not show up here — most
-    // often because its date falls outside the current date filter. Catch
-    // that and say so plainly instead of leaving it looking like the driver
-    // just vanished.
-    const stillThere = buildPlanGroups(document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value)
-      .some(g => g.drivers && g.drivers[driverName] && (g.group_id === group.group_id || g.key === group.key));
-    if (!stillThere) {
-      alert(`${driverName} was saved, but isn't showing in this view. The most likely reason: this row's date (${payload.date || 'blank'}) falls outside the date range shown at the top of the planning grid — widen that range and check again.`);
-    }
-  } catch (err) {
-    console.error('addDriverToGroup failed', err);
-    alert('Could not add driver — ' + err.message + '. Check your connection and try again; if it keeps happening, open the browser console (F12) and send a screenshot of any red error.');
+  const gid = group.group_id || group.key;
+  group.group_id = gid;
+  const row = { plan_id: 'tmp_' + (++planTmpSeq), _temp: true, group_id: gid, driver: driverName, loads_to_give: 0 };
+  applyGroupToRow(row, group);
+  planCache.push(row);
+  planDraftGroups = planDraftGroups.filter(g => g.key !== group.key); // it's a real column now
+  const [a, b] = planRange();
+  redrawPlan();
+  if (group.date < a || group.date > b) {
+    alert(`${driverName} was added, but this row's date (${group.date}) falls outside the date range shown at the top of the planning grid — widen that range to see it.`);
   }
+  return queuePlanSave(gid, () => persistPlanRow(row));
 }
 
 // Called on blur of a driver's "Assigned" cell.
 function syncDriverAssigned(groupKey, driverName, rawValue){
-  return withGroupLock(groupKey, () => syncDriverAssignedInner(groupKey, driverName, rawValue));
-}
-async function syncDriverAssignedInner(groupKey, driverName, rawValue){
   const group = findGroup(groupKey);
   if (!group) return;
   const loadsToGive = parseFloat(rawValue) || 0;
@@ -4823,65 +4849,60 @@ async function syncDriverAssignedInner(groupKey, driverName, rawValue){
   const offEntry = loadsToGive > 0 ? timeOffFor(driverName, group.date) : null;
   if (offEntry && !(existing && Number(existing.loads_to_give) === loadsToGive)) {
     if (!confirm(`${driverName} is marked OFF on ${group.date}${offEntry.reason ? ' (' + offEntry.reason + ')' : ''}. Give them ${loadsToGive} load${loadsToGive === 1 ? '' : 's'} anyway?`)) {
-      renderPlanDashboard(document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value);
+      redrawPlan();
       return;
     }
   }
   if (!group.rate_per_load) group.rate_per_load = (Number(group.tons_per_load) || 0) * (Number(group.rate_per_ton) || 0);
-
-  const payload = { date: group.date, driver: driverName, site: group.site, company: group.company,
-    rate_per_ton: group.rate_per_ton, tons_per_load: group.tons_per_load,
-    rate_per_load: group.rate_per_load, weeks_fsc: group.weeks_fsc,
-    loads_to_give: loadsToGive, group_id: group.group_id || undefined,
-    target_quantity: group.target_quantity !== null && group.target_quantity !== undefined ? group.target_quantity : undefined,
-    product: group.product || '', site_time: group.time || '' };
-
-  try {
-    if (existing && existing.plan_id) {
-      await fetchBridge('updatePlannedLoad', { planId: existing.plan_id, payload: JSON.stringify(payload) });
-    } else {
-      const result = await fetchBridge('savePlannedLoad', { payload: JSON.stringify(payload) });
-      if (!group.group_id && result.group_id) group.group_id = result.group_id;
-    }
-    await loadDispatchPlanData();
-  } catch (err) {
-    alert('Could not save — ' + err.message);
+  const gid = group.group_id || group.key;
+  group.group_id = gid;
+  let row = planRowFor(gid, driverName);
+  if (row) {
+    if (Number(row.loads_to_give) === loadsToGive) return; // nothing changed — don't write anything
+    row.loads_to_give = loadsToGive;
+  } else {
+    row = { plan_id: 'tmp_' + (++planTmpSeq), _temp: true, group_id: gid, driver: driverName, loads_to_give: loadsToGive };
+    applyGroupToRow(row, group);
+    planCache.push(row);
+    planDraftGroups = planDraftGroups.filter(g => g.key !== group.key);
   }
+  redrawPlan();
+  return queuePlanSave(gid, () => persistPlanRow(row));
 }
 
-async function deletePlannedLoadUI(planId){
+function deletePlannedLoadUI(planId){
   if (!confirm('Remove this driver from this row?')) return;
-  try {
-    await fetchBridge('deletePlannedLoad', { planId });
-    await loadDispatchPlanData();
-  } catch (err) {
-    alert('Could not delete — ' + err.message);
-  }
+  const row = planCache.find(p => String(p.plan_id) === String(planId));
+  if (!row) return;
+  row._gone = true;
+  planCache = planCache.filter(p => p !== row);
+  redrawPlan();
+  if (row._temp) return; // never reached the Sheet (or its save is still queued and will skip it)
+  return queuePlanSave(row.group_id || ('del_' + planId), async () => { await fetchBridge('deletePlannedLoad', { planId: row.plan_id }); });
 }
 
-// Deletes an entire entry row — every driver assigned to it, and the row
-// itself. For a not-yet-saved draft row (no drivers ever added), this just
-// removes it locally since nothing was ever written to the sheet.
-async function deleteWholeRow(groupKey){
+// Deletes an entire column — every driver assigned to it. A draft column that
+// was never saved just disappears locally.
+function deleteWholeRow(groupKey){
   const group = findGroup(groupKey);
   if (!group) return;
-
-  const driverPlanIds = Object.values(group.drivers || {}).map(d => d.plan_id).filter(Boolean);
+  const gid = group.group_id || group.key;
+  const rows = planCache.filter(p => p.group_id === gid);
   const label = [group.date, group.site, group.company].filter(Boolean).join(' · ') || 'this entry';
-  if (driverPlanIds.length === 0) {
+  if (rows.length === 0) {
     if (!confirm(`Delete ${label}? It hasn't been saved yet, so this just clears it from the grid.`)) return;
     planDraftGroups = planDraftGroups.filter(g => g.key !== groupKey);
-    renderPlanDashboard(document.getElementById('planFilterStart').value, document.getElementById('planFilterEnd').value);
+    redrawPlan();
     return;
   }
-
-  if (!confirm(`Delete ${label}? This removes it for all ${driverPlanIds.length} driver${driverPlanIds.length === 1 ? '' : 's'} assigned to it — this can't be undone.`)) return;
-  try {
-    await Promise.all(driverPlanIds.map(planId => fetchBridge('deletePlannedLoad', { planId })));
-    await loadDispatchPlanData();
-  } catch (err) {
-    alert('Could not delete — ' + err.message);
-  }
+  if (!confirm(`Delete ${label}? This removes it for all ${rows.length} driver${rows.length === 1 ? '' : 's'} assigned to it — this can't be undone.`)) return;
+  rows.forEach(r => { r._gone = true; });
+  planCache = planCache.filter(p => !rows.includes(p));
+  planDraftGroups = planDraftGroups.filter(g => g.key !== groupKey);
+  redrawPlan();
+  return queuePlanSave(gid, async () => {
+    for (const r of rows) if (!r._temp) await fetchBridge('deletePlannedLoad', { planId: r.plan_id });
+  });
 }
 
 function computedRatePerLoad(group){

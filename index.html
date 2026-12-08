@@ -268,7 +268,13 @@
   .off-toggle.is-working{color:var(--text3);}
 
   /* Top nav links + address book + help */
-  .top-links{display:flex; gap:10px; margin:-8px 0 16px;}
+  .top-links{display:flex; flex-wrap:wrap; gap:8px; margin:-8px 0 16px;}
+  @media (max-width:640px){
+    .top-links{flex-wrap:nowrap; overflow-x:auto; -webkit-overflow-scrolling:touch; touch-action:pan-x pan-y;
+      scrollbar-width:none; padding-bottom:4px; margin-right:-16px; padding-right:16px;}
+    .top-links::-webkit-scrollbar{display:none;}
+    .top-links .top-link-btn{flex:0 0 auto; max-width:none; white-space:nowrap;}
+  }
   .top-link-btn{
     width:auto; margin:0; padding:8px 14px; font-size:13px; font-weight:600;
     background:var(--panel2); color:var(--text-dim); border:1px solid var(--border2);
@@ -2075,7 +2081,10 @@ function matchLocation(text){
   // Also fuzzy-match your own saved addresses (any company) — a short
   // reference like "United" should still find a saved "United Sand &
   // Gravel Island Plant" entry, the same way it works for the built-in book.
-  customAddressCache.forEach(c => scoreCandidate(c.station_name, c.address));
+  // Saved lane entries named like "A to B" hold only ONE address (the delivery end), so they
+  // must never be fuzzy-matched as a plain location — otherwise "United Sand" would pick up
+  // the lane entry's delivery address as its pickup. (Exact-name matches are handled above.)
+  customAddressCache.forEach(c => { if (!/\s+to\s+/i.test(c.station_name || '')) scoreCandidate(c.station_name, c.address); });
 
   if(!best || bestScore === 0) return {matched:false, station:null, address:null, confidence:0};
   return {matched:true, ...best};
@@ -5578,7 +5587,13 @@ function resolveSiteAddressesForGroup(group){
   const exact = exactRouteSplit(label);
   if (exact) return out(resolveHalf(exact.pickup, true), resolveHalf(exact.delivery, true));
   const splitMatch = label.match(/^(.*?)\s+to\s+(.*)$/i);
-  if (splitMatch) return out(resolveHalf(splitMatch[1]), resolveHalf(splitMatch[2]));
+  if (splitMatch) {
+    // A saved "A to B" lane holds only the delivery address — use it for the delivery end.
+    const lane = matchLocation(label);
+    const laneIsExact = lane.matched && lane.confidence === 1 && (lane.station || '').trim().toLowerCase() === label.trim().toLowerCase();
+    const dHalf = laneIsExact ? { station: splitMatch[2].trim(), address: lane.address, confidence: 1 } : resolveHalf(splitMatch[2]);
+    return out(resolveHalf(splitMatch[1], true), dHalf);
+  }
   return out({ station: '', address: '', confidence: 0 }, resolveHalf(label));
 }
 
